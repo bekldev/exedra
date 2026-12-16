@@ -28,11 +28,13 @@
       "new_sqlite_classes": ["UserDO", "GuildDO", "ChannelDO", "UsageDO", "LimiterDO"],
     },
   ],
-  "vars": { "MEDIA_BUDGET_GB": "800" },
+  // The free Realtime allowance (1,000 GB per month) is shared by every environment on the
+  // account, so the estimated budgets below add up to 800 GB and leave room for estimate errors.
+  "vars": { "MEDIA_BUDGET_GB": "50" },
   "env": {
     "staging": {
       "name": "exedra-staging",
-      "vars": { "MEDIA_BUDGET_GB": "800" },
+      "vars": { "MEDIA_BUDGET_GB": "100" },
       "durable_objects": {
         "bindings": [
           { "name": "USER", "class_name": "UserDO" },
@@ -45,7 +47,7 @@
     },
     "production": {
       "name": "exedra-production",
-      "vars": { "MEDIA_BUDGET_GB": "800" },
+      "vars": { "MEDIA_BUDGET_GB": "650" },
       "durable_objects": {
         "bindings": [
           { "name": "USER", "class_name": "UserDO" },
