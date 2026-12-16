@@ -1,0 +1,25 @@
+{
+  "name": "@exedra/adapter-node",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "start": "node src/main.ts"
+  },
+  "dependencies": {
+    "@exedra/core": "workspace:*",
+    "@exedra/protocol": "workspace:*",
+    "ws": "8.23.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "@types/ws": "8.18.2",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12"
+  }
+}

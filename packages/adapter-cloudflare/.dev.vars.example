@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local development. Never commit the real file.
+SESSION_SIGNING_KEY=replace-with-output-of-openssl-rand-base64-48
+REALTIME_APP_ID=replace-with-your-realtime-app-id
+REALTIME_APP_TOKEN=replace-with-your-realtime-app-token

@@ -1,0 +1,60 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "exedra-dev",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "assets": {
+    "directory": "../../apps/web/dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"],
+    "not_found_handling": "single-page-application",
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "USER", "class_name": "UserDO" },
+      { "name": "GUILD", "class_name": "GuildDO" },
+      { "name": "CHANNEL", "class_name": "ChannelDO" },
+      { "name": "USAGE", "class_name": "UsageDO" },
+      { "name": "LIMITER", "class_name": "LimiterDO" },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserDO", "GuildDO", "ChannelDO", "UsageDO", "LimiterDO"],
+    },
+  ],
+  "vars": { "MEDIA_BUDGET_GB": "800" },
+  "env": {
+    "staging": {
+      "name": "exedra-staging",
+      "vars": { "MEDIA_BUDGET_GB": "800" },
+      "durable_objects": {
+        "bindings": [
+          { "name": "USER", "class_name": "UserDO" },
+          { "name": "GUILD", "class_name": "GuildDO" },
+          { "name": "CHANNEL", "class_name": "ChannelDO" },
+          { "name": "USAGE", "class_name": "UsageDO" },
+          { "name": "LIMITER", "class_name": "LimiterDO" },
+        ],
+      },
+    },
+    "production": {
+      "name": "exedra-production",
+      "vars": { "MEDIA_BUDGET_GB": "800" },
+      "durable_objects": {
+        "bindings": [
+          { "name": "USER", "class_name": "UserDO" },
+          { "name": "GUILD", "class_name": "GuildDO" },
+          { "name": "CHANNEL", "class_name": "ChannelDO" },
+          { "name": "USAGE", "class_name": "UsageDO" },
+          { "name": "LIMITER", "class_name": "LimiterDO" },
+        ],
+      },
+    },
+  },
+}

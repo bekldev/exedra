@@ -1,0 +1,119 @@
+/* Design tokens from the Exedra design system. All visual values go through these variables. */
+:root {
+  color-scheme: light;
+  --ex-primary: #4e0d1e;
+  --ex-on-primary: #ffffff;
+  --ex-primary-container: #6b2433;
+  --ex-on-primary-container: #ec8c9b;
+  --ex-secondary: #39675a;
+  --ex-on-secondary: #ffffff;
+  --ex-secondary-container: #bbeddc;
+  --ex-on-secondary-container: #3f6d60;
+  --ex-error: #ba1a1a;
+  --ex-on-error: #ffffff;
+  --ex-error-container: #ffdad6;
+  --ex-on-error-container: #93000a;
+  --ex-surface: #f9f9f7;
+  --ex-surface-container-lowest: #ffffff;
+  --ex-surface-container-low: #f4f4f2;
+  --ex-surface-container: #eeeeec;
+  --ex-surface-container-high: #e8e8e6;
+  --ex-surface-container-highest: #e2e3e1;
+  --ex-surface-variant: #f6dcde;
+  --ex-on-surface: #1a1c1b;
+  --ex-on-surface-variant: #544244;
+  --ex-outline: #867274;
+  --ex-outline-variant: #ebeae6;
+  --ex-scrim: rgb(26 28 27 / 0.45);
+
+  --ex-font-display: 'IBM Plex Serif', Georgia, serif;
+  --ex-font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+  --ex-font-mono: 'IBM Plex Mono', ui-monospace, monospace;
+
+  --ex-space-xs: 4px;
+  --ex-space-sm: 8px;
+  --ex-space-md: 12px;
+  --ex-space-lg: 16px;
+  --ex-space-xl: 24px;
+  --ex-space-section: 32px;
+
+  --ex-radius-sm: 4px;
+  --ex-radius-default: 6px;
+  --ex-radius-md: 8px;
+  --ex-radius-lg: 12px;
+  --ex-radius-full: 9999px;
+
+  --ex-motion-state: 100ms ease-out;
+  --ex-motion-enter: 200ms cubic-bezier(0.2, 0, 0, 1);
+  --ex-motion-exit: 150ms cubic-bezier(0.3, 0, 1, 1);
+
+  --ex-rail-width: 64px;
+  --ex-sidebar-width: 240px;
+  --ex-panel-width: 256px;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --ex-primary: #ffb2bc;
+  --ex-on-primary: #5b1727;
+  --ex-primary-container: #6b2433;
+  --ex-on-primary-container: #ec8c9b;
+  --ex-secondary: #a0d1c1;
+  --ex-on-secondary: #02382d;
+  --ex-secondary-container: #204f43;
+  --ex-on-secondary-container: #8fbfaf;
+  --ex-error: #ffb4ab;
+  --ex-on-error: #690005;
+  --ex-error-container: #93000a;
+  --ex-on-error-container: #ffdad6;
+  --ex-surface: #121413;
+  --ex-surface-container-lowest: #0d0f0e;
+  --ex-surface-container-low: #1a1c1b;
+  --ex-surface-container: #1e201f;
+  --ex-surface-container-high: #282a29;
+  --ex-surface-container-highest: #333534;
+  --ex-surface-variant: #544244;
+  --ex-on-surface: #e2e3e1;
+  --ex-on-surface-variant: #d9c1c3;
+  --ex-outline: #a18c8d;
+  --ex-outline-variant: #242725;
+  --ex-scrim: rgb(0 0 0 / 0.6);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --ex-primary: #ffb2bc;
+    --ex-on-primary: #5b1727;
+    --ex-primary-container: #6b2433;
+    --ex-on-primary-container: #ec8c9b;
+    --ex-secondary: #a0d1c1;
+    --ex-on-secondary: #02382d;
+    --ex-secondary-container: #204f43;
+    --ex-on-secondary-container: #8fbfaf;
+    --ex-error: #ffb4ab;
+    --ex-on-error: #690005;
+    --ex-error-container: #93000a;
+    --ex-on-error-container: #ffdad6;
+    --ex-surface: #121413;
+    --ex-surface-container-lowest: #0d0f0e;
+    --ex-surface-container-low: #1a1c1b;
+    --ex-surface-container: #1e201f;
+    --ex-surface-container-high: #282a29;
+    --ex-surface-container-highest: #333534;
+    --ex-surface-variant: #544244;
+    --ex-on-surface: #e2e3e1;
+    --ex-on-surface-variant: #d9c1c3;
+    --ex-outline: #a18c8d;
+    --ex-outline-variant: #242725;
+    --ex-scrim: rgb(0 0 0 / 0.6);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ex-motion-state: 0ms linear;
+    --ex-motion-enter: 0ms linear;
+    --ex-motion-exit: 0ms linear;
+  }
+}

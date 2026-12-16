@@ -1,0 +1,22 @@
+{
+  "name": "exedra-test",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "USER", "class_name": "UserDO" },
+      { "name": "GUILD", "class_name": "GuildDO" },
+      { "name": "CHANNEL", "class_name": "ChannelDO" },
+      { "name": "USAGE", "class_name": "UsageDO" },
+      { "name": "LIMITER", "class_name": "LimiterDO" },
+    ],
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserDO", "GuildDO", "ChannelDO", "UsageDO", "LimiterDO"],
+    },
+  ],
+  "vars": { "SESSION_SIGNING_KEY": "test-signing-key-0123456789abcdefghijklmnopqrstuvwxyz" },
+}

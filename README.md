@@ -1,0 +1,52 @@
+# Exedra
+
+Exedra is a chat platform similar to Discord in which the operator cannot read any content. Text channels, direct messages and voice and video calls are end-to-end encrypted with MLS (RFC 9420). The server runs on Cloudflare Workers and Durable Objects and only stores and forwards ciphertext. A Node.js adapter runs the same core on your own hardware.
+
+## Deploying to Cloudflare (recommended)
+
+Everything fits into the free Cloudflare plan. No payment method is needed.
+
+1. Create a free Cloudflare account and choose a `workers.dev` subdomain.
+2. Create an API token with the permissions **Account · Workers Scripts · Edit** and **Account · Account Settings · Read**.
+3. Optional, for voice and video: create a Cloudflare Realtime (SFU) app and note its app ID and token.
+4. Generate a signing key: `openssl rand -base64 48`.
+5. In the GitHub repository, create the environments `staging` and `production` and add the following to each environment:
+   - secret `CLOUDFLARE_API_TOKEN`
+   - variable `CLOUDFLARE_ACCOUNT_ID`
+   - secret `SESSION_SIGNING_KEY` (a different value per environment)
+   - variable `REALTIME_APP_ID` and secret `REALTIME_APP_TOKEN` (optional, enables calls)
+6. Every push to `main` that passes CI deploys to `staging`. Publishing a GitHub release deploys to `production` after manual approval.
+
+### Manual deployment
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+cd packages/adapter-cloudflare
+npx wrangler secret put SESSION_SIGNING_KEY --env staging
+npx wrangler deploy --env staging --var REALTIME_APP_ID:<your-app-id>
+```
+
+## Running on your own server (Node.js adapter)
+
+Requires Node.js 22.19 or newer and a reverse proxy with HTTPS (passkeys need a secure origin).
+
+```bash
+pnpm install --frozen-lockfile
+pnpm build
+cd packages/adapter-node
+SESSION_SIGNING_KEY="$(openssl rand -base64 48)" PUBLIC_ORIGIN=https://chat.example.org \
+  DATA_DIR=./data STATIC_DIR=../../apps/web/dist PORT=8788 node src/main.ts
+```
+
+Calls are not available with the Node.js adapter yet.
+
+## Local development
+
+```bash
+pnpm install
+cp packages/adapter-cloudflare/.dev.vars.example packages/adapter-cloudflare/.dev.vars
+pnpm dev
+```
+
+The app is then served at `http://localhost:8787`.
