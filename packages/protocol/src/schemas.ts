@@ -1,5 +1,9 @@
 import { z } from 'zod'
 
+// The web app runs under a CSP without 'unsafe-eval'. Zod would otherwise probe eval and trigger a
+// CSP violation report on every page load.
+z.config({ jitless: true })
+
 export const PROTOCOL_VERSION = 1 as const
 export const API_PREFIX = `/api/v${PROTOCOL_VERSION}`
 

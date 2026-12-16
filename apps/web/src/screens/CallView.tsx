@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Menu, Mic, MicOff, MonitorUp, PhoneOff, Video, VideoOff } from 'lucide-react'
-import type { ChannelInfo, GuildSnapshot } from '@exedra/protocol'
+import type { CallParticipant, ChannelInfo, GuildSnapshot } from '@exedra/protocol'
 import { Avatar } from '../components/Avatar.tsx'
 import { type MessageKey, t } from '../i18n/index.ts'
 import { activeSession, joinCall, leaveCall, useActiveCall } from '../lib/activeCall.ts'
@@ -8,6 +8,9 @@ import { callsSupported } from '../lib/call.ts'
 import { isApiError } from '../lib/api.ts'
 import { useEngine, useNames } from '../lib/hooks.ts'
 import { useApp } from '../lib/store.ts'
+
+/** Stable empty list: a new [] per render would make the store selector loop forever. */
+const NO_PARTICIPANTS: CallParticipant[] = []
 
 function VideoTile({
   stream,
@@ -69,7 +72,7 @@ export function CallView({
   const engine = useEngine()
   const names = useNames()
   const me = useApp((s) => s.me)!
-  const participants = useApp((s) => s.calls[channel.id] ?? [])
+  const participants = useApp((s) => s.calls[channel.id] ?? NO_PARTICIPANTS)
   const call = useActiveCall()
   const inThisCall = call?.channelId === channel.id
   const [error, setError] = useState<MessageKey | null>(null)

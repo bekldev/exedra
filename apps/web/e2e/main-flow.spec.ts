@@ -90,3 +90,32 @@ test('two people create a server and write to each other with end-to-end encrypt
   await aliceContext.close()
   await bobContext.close()
 })
+
+test('opening a voice channel shows the call screen', async ({ browser }) => {
+  const context = await browser.newContext()
+  const page = await withPasskeys(context)
+  const errors: string[] = []
+  page.on('pageerror', (err) => errors.push(err.message))
+
+  await register(page, 'Carla Clausen')
+  await page.getByRole('button', { name: 'Neuen Server gründen' }).first().click()
+  await page.getByLabel('Name des Servers').fill('Werkstatt')
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: 'Server gründen', exact: true })
+    .click()
+  await expect(page.getByRole('heading', { name: '# allgemeines' })).toBeVisible()
+
+  await page.getByRole('button', { name: 'Kanal anlegen' }).first().click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Sprache und Video' }).click()
+  await dialog.getByLabel('Name des Kanals').fill('Sprechzimmer')
+  await dialog.getByRole('button', { name: 'Kanal anlegen', exact: true }).click()
+
+  await page.getByRole('link', { name: 'Sprechzimmer' }).click()
+  await expect(page.getByRole('heading', { name: 'Sprechzimmer', level: 1 })).toBeVisible()
+  await expect(page.getByText('Noch niemand ist in diesem Kanal.')).toBeVisible()
+  expect(errors).toEqual([])
+
+  await context.close()
+})
