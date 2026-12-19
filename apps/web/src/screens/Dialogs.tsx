@@ -1,15 +1,13 @@
 import { type FormEvent, useEffect, useState } from 'react'
 import { Check, Copy } from 'lucide-react'
-import { CIPHERSUITES, INVITE_TTLS, type InviteCreated } from '@exedra/protocol'
-import { type SafetyCode, buildLinkUrl, createLinkSecret, linkControlCode } from '@exedra/crypto'
+import { type CiphersuiteName, CIPHERSUITES, INVITE_TTLS } from '@exedra/protocol'
 import { Avatar } from '../components/Avatar.tsx'
 import { Dialog } from '../components/Dialog.tsx'
 import { QrCode } from '../components/QrCode.tsx'
 import { type MessageKey, formatDate, formatDateTime, t } from '../i18n/index.ts'
-import { api, isApiError } from '../lib/api.ts'
+import { isApiError } from '../lib/api.ts'
 import { errorKey, useEngine } from '../lib/hooks.ts'
-import { createLinkWithSecret } from '../lib/session.ts'
-import { navigate, useApp } from '../lib/store.ts'
+import { type ChannelView as ChannelInfo, navigate, useApp } from '../lib/store.ts'
 
 function CopyButton({ text }: { text: string }) {
   const [done, setDone] = useState(false)
@@ -43,14 +41,12 @@ export function CreateServerDialog({ onClose }: { onClose: () => void }) {
     e.preventDefault()
     setBusy(true)
     try {
-      const { guildId } = await api.post<{ guildId: string }>('/guilds', {
-        name: name.trim(),
-        firstChannelName: t('server.defaultChannel'),
-      })
-      await engine.refreshAll()
-      const snap = await engine.refreshGuild(guildId)
+      const { spaceId, channelId } = await engine.createGuild(
+        name.trim(),
+        t('server.defaultChannel'),
+      )
       onClose()
-      navigate({ name: 'guild', guildId, channelId: snap?.channels[0]?.id ?? null })
+      navigate({ name: 'guild', spaceId, channelId })
     } catch (err) {
       setError(isApiError(err, 'limit_reached') ? 'server.limit' : errorKey(err))
     } finally {
@@ -95,13 +91,13 @@ export function JoinServerDialog({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState(false)
   const submit = (e: FormEvent) => {
     e.preventDefault()
-    const match = /#\/invite\/([A-Za-z0-9_-]{8,64})\/([A-Za-z0-9_-]{8,64})/.exec(text.trim())
+    const match = /#\/invite\/([A-Za-z0-9_-]{8,64})\/([A-Za-z0-9_-]{40,64})/.exec(text.trim())
     if (!match) {
       setError(true)
       return
     }
     onClose()
-    navigate({ name: 'invite', guildId: match[1]!, code: match[2]! })
+    navigate({ name: 'invite', spaceId: match[1]!, secret: match[2]! })
   }
   return (
     <Dialog title={t('server.joinTitle')} onClose={onClose}>
@@ -136,12 +132,12 @@ export function JoinServerDialog({ onClose }: { onClose: () => void }) {
 }
 
 export function ChannelDialog({
-  guildId,
+  spaceId,
   channel,
   onClose,
 }: {
-  guildId: string
-  channel?: { id: string; name: string; kind: 'text' | 'voice' }
+  spaceId: string
+  channel?: ChannelInfo
   onClose: () => void
 }) {
   const engine = useEngine()
@@ -153,16 +149,13 @@ export function ChannelDialog({
     e.preventDefault()
     setBusy(true)
     try {
+      const space = engine.space(spaceId)
+      if (!space) throw new Error('not_ready')
       if (channel) {
-        await api.patch(`/guilds/${guildId}/channels/${channel.id}`, { name: name.trim() })
-        await engine.refreshGuild(guildId)
+        await space.renameChannel(channel.id, name.trim())
       } else {
-        const { channelId } = await api.post<{ channelId: string }>(`/guilds/${guildId}/channels`, {
-          name: name.trim(),
-          kind,
-        })
-        await engine.refreshGuild(guildId)
-        navigate({ name: 'guild', guildId, channelId })
+        const channelId = await space.createChannel(kind, name.trim())
+        navigate({ name: 'guild', spaceId, channelId })
       }
       onClose()
     } catch (err) {
@@ -213,23 +206,24 @@ export function ChannelDialog({
   )
 }
 
-export function InviteDialog({ guildId, onClose }: { guildId: string; onClose: () => void }) {
-  const guild = useApp((s) => s.guilds[guildId])
+export function InviteDialog({ spaceId, onClose }: { spaceId: string; onClose: () => void }) {
+  const engine = useEngine()
+  const guild = useApp((s) => s.spaces[spaceId])
   const [ttl, setTtl] = useState<number>(86400)
-  const [invite, setInvite] = useState<InviteCreated | null>(null)
+  const [invite, setInvite] = useState<{ url: string; expiresAt: number } | null>(null)
   const [error, setError] = useState<MessageKey | null>(null)
   useEffect(() => {
     let cancelled = false
     setInvite(null)
-    api
-      .post<InviteCreated>(`/guilds/${guildId}/invites`, { ttlSeconds: ttl })
+    engine
+      .createInvite(spaceId, ttl)
       .then((inv) => !cancelled && setInvite(inv))
       .catch((err: unknown) => !cancelled && setError(errorKey(err)))
     return () => {
       cancelled = true
     }
-  }, [guildId, ttl])
-  const link = invite ? `${location.origin}/#/invite/${guildId}/${invite.code}` : ''
+  }, [engine, spaceId, ttl])
+  const link = invite?.url ?? ''
   const ttlLabel: Record<number, MessageKey> = {
     3600: 'invite.ttl1h',
     86400: 'invite.ttl24h',
@@ -238,7 +232,7 @@ export function InviteDialog({ guildId, onClose }: { guildId: string; onClose: (
   return (
     <Dialog
       title={t('invite.title')}
-      subtitle={guild?.name}
+      subtitle={guild?.name ?? undefined}
       onClose={onClose}
       actions={
         <button type="button" className="btn btn-primary" onClick={onClose}>
@@ -285,28 +279,27 @@ export function InviteDialog({ guildId, onClose }: { guildId: string; onClose: (
 }
 
 export function SafetyCodeDialog({
-  peerId,
-  peerName,
-  channelId,
+  spaceId,
+  memberId,
+  name,
   onClose,
 }: {
-  peerId: string
-  peerName: string
-  channelId?: string
+  spaceId: string
+  memberId: string
+  name: string
   onClose: () => void
 }) {
   const engine = useEngine()
-  const verified = useApp((s) => s.verified[peerId])
-  const [code, setCode] = useState<SafetyCode | null | undefined>(undefined)
-  useEffect(() => {
-    void engine.safetyCode(peerId, channelId).then(setCode)
-  }, [engine, peerId, channelId])
+  const verified = useApp((s) => s.verified[`${spaceId}:${memberId}`])
+  // Recomputed whenever the space's members change, so a new key shows up at once.
+  useApp((s) => s.spaces[spaceId])
+  const code = engine.safetyCode(spaceId, memberId)
   const isVerified = !!code && verified?.fingerprint === code.fingerprint
   return (
     <Dialog
-      title={peerName}
+      title={name}
       subtitle={t('safety.title')}
-      aside={<Avatar name={peerName} />}
+      aside={<Avatar name={name} />}
       onClose={onClose}
       actions={
         code ? (
@@ -316,7 +309,7 @@ export function SafetyCodeDialog({
               <button
                 type="button"
                 className="btn btn-ghost"
-                onClick={() => void engine.markVerified(peerId, null)}
+                onClick={() => void engine.markVerified(spaceId, memberId, null)}
               >
                 {t('safety.unverify')}
               </button>
@@ -324,7 +317,7 @@ export function SafetyCodeDialog({
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => void engine.markVerified(peerId, code.fingerprint)}
+                onClick={() => void engine.markVerified(spaceId, memberId, code.fingerprint)}
               >
                 {t('safety.markVerified')}
               </button>
@@ -334,9 +327,7 @@ export function SafetyCodeDialog({
       }
     >
       <p className="body-lg">{t('safety.intro')}</p>
-      {code === undefined ? (
-        <p className="body-sm muted">{t('common.loading')}</p>
-      ) : code === null ? (
+      {code === null ? (
         <p className="body-sm muted">{t('safety.unavailable')}</p>
       ) : (
         <>
@@ -366,7 +357,7 @@ export function SafetyCodeDialog({
 }
 
 export function LinkQrDialog({ onClose }: { onClose: () => void }) {
-  const me = useApp((s) => s.me)
+  const engine = useEngine()
   const [state, setState] = useState<{ url: string; code: string; expiresAt: number } | null>(null)
   const [now, setNow] = useState(Date.now())
   const [error, setError] = useState<MessageKey | null>(null)
@@ -374,22 +365,15 @@ export function LinkQrDialog({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     let cancelled = false
-    const secret = createLinkSecret()
     setState(null)
-    void (async () => {
-      try {
-        const { linkId, expiresAt } = await createLinkWithSecret(secret)
-        const url = buildLinkUrl(location.origin, { userId: me!.userId, linkId, secret })
-        const code = await linkControlCode(secret)
-        if (!cancelled) setState({ url, code, expiresAt })
-      } catch (err) {
-        if (!cancelled) setError(errorKey(err))
-      }
-    })()
+    engine
+      .createLink()
+      .then((link) => !cancelled && setState(link))
+      .catch((err: unknown) => !cancelled && setError(errorKey(err)))
     return () => {
       cancelled = true
     }
-  }, [me, round])
+  }, [engine, round])
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -522,11 +506,11 @@ export function ConfirmDialog({
   )
 }
 
-export function ServerDialog({ guildId, onClose }: { guildId: string; onClose: () => void }) {
+export function ServerDialog({ spaceId, onClose }: { spaceId: string; onClose: () => void }) {
   const engine = useEngine()
-  const guild = useApp((s) => s.guilds[guildId])
+  const guild = useApp((s) => s.spaces[spaceId])
   const [name, setName] = useState(guild?.name ?? '')
-  const [suite, setSuite] = useState<string>(CIPHERSUITES[0])
+  const [suite, setSuite] = useState<CiphersuiteName>(CIPHERSUITES[0])
   const [confirm, setConfirm] = useState<'leave' | 'delete' | 'suite' | null>(null)
   const [error, setError] = useState<MessageKey | null>(null)
   const [done, setDone] = useState(false)
@@ -536,8 +520,7 @@ export function ServerDialog({ guildId, onClose }: { guildId: string; onClose: (
   const rename = async (e: FormEvent) => {
     e.preventDefault()
     try {
-      await api.patch(`/guilds/${guildId}`, { name: name.trim() })
-      await engine.refreshAll()
+      await engine.space(spaceId)?.rename(name.trim())
       setDone(true)
     } catch (err) {
       setError(errorKey(err))
@@ -546,7 +529,11 @@ export function ServerDialog({ guildId, onClose }: { guildId: string; onClose: (
 
   return (
     <>
-      <Dialog title={t('server.settingsTitle')} subtitle={guild.name} onClose={onClose}>
+      <Dialog
+        title={t('server.settingsTitle')}
+        subtitle={guild.name ?? undefined}
+        onClose={onClose}
+      >
         {canManage ? (
           <form className="stack" onSubmit={rename}>
             <div className="field">
@@ -580,7 +567,7 @@ export function ServerDialog({ guildId, onClose }: { guildId: string; onClose: (
                 id="server-suite"
                 className="select mono"
                 value={suite}
-                onChange={(e) => setSuite(e.target.value)}
+                onChange={(e) => setSuite(e.target.value as CiphersuiteName)}
               >
                 {CIPHERSUITES.map((s) => (
                   <option key={s} value={s}>
@@ -623,14 +610,13 @@ export function ServerDialog({ guildId, onClose }: { guildId: string; onClose: (
       </Dialog>
       {confirm === 'leave' ? (
         <ConfirmDialog
-          title={t('server.leaveTitle', { name: guild.name })}
+          title={t('server.leaveTitle', { name: guild.name ?? '…' })}
           body={t('server.leaveBody')}
           confirmLabel={t('server.leave')}
           danger
           onClose={() => setConfirm(null)}
           onConfirm={async () => {
-            await api.post(`/guilds/${guildId}/leave`)
-            await engine.refreshAll()
+            await engine.leaveSpace(spaceId)
             onClose()
             navigate({ name: 'home' })
           }}
@@ -638,14 +624,13 @@ export function ServerDialog({ guildId, onClose }: { guildId: string; onClose: (
       ) : null}
       {confirm === 'delete' ? (
         <ConfirmDialog
-          title={t('server.deleteTitle', { name: guild.name })}
+          title={t('server.deleteTitle', { name: guild.name ?? '…' })}
           body={t('server.deleteBody')}
           confirmLabel={t('server.delete')}
           danger
           onClose={() => setConfirm(null)}
           onConfirm={async () => {
-            await api.del(`/guilds/${guildId}`)
-            await engine.refreshAll()
+            await engine.deleteSpace(spaceId)
             onClose()
             navigate({ name: 'home' })
           }}
@@ -658,10 +643,7 @@ export function ServerDialog({ guildId, onClose }: { guildId: string; onClose: (
           confirmLabel={t('server.suiteApply')}
           onClose={() => setConfirm(null)}
           onConfirm={async () => {
-            for (const c of guild.channels) {
-              await api.post(`/channels/${c.id}/reset`, { ciphersuite: suite })
-              void engine.syncChannel(c.id)
-            }
+            await engine.space(spaceId)?.resetGroup(suite)
             onClose()
           }}
         />

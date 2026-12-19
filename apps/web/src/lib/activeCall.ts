@@ -11,12 +11,12 @@ function notify(): void {
   listeners.forEach((l) => l())
 }
 
-export async function joinCall(engine: Engine, channelId: string): Promise<void> {
+export async function joinCall(engine: Engine, spaceId: string, channelId: string): Promise<void> {
   if (session && !session.isClosed) {
     if (session.channelId === channelId) return
     await leaveCall()
   }
-  const next = await CallSession.join(engine, channelId)
+  const next = await CallSession.join(engine, spaceId, channelId)
   session = next
   unsubscribe = next.subscribe((s) => {
     snapshot = next.isClosed ? null : s

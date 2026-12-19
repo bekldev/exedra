@@ -6,8 +6,8 @@ import type {
   PullResponse,
   TrackKind,
 } from '@exedra/protocol'
-import { api } from './api.ts'
 import type { Engine } from './engine.ts'
+import type { SpaceClient } from './space.ts'
 import { store } from './store.ts'
 
 const KEYRING_SIZE = 16
@@ -37,12 +37,13 @@ export function callsSupported(): boolean {
 
 export interface RemoteTile {
   mid: string
-  deviceId: string
+  mdid: string
   kind: TrackKind
   stream: MediaStream
 }
 
 export interface CallSnapshot {
+  spaceId: string
   channelId: string
   joinedAt: number
   muted: boolean
@@ -75,7 +76,7 @@ export class CallSession {
   private readonly legacy: boolean
   private readonly sent = new Map<TrackKind, Sent>()
   private readonly pulled = new Map<string, string>()
-  private readonly midInfo = new Map<string, { deviceId: string; kind: TrackKind }>()
+  private readonly midInfo = new Map<string, { mdid: string; kind: TrackKind }>()
   private readonly remote = new Map<string, RemoteTile>()
   private readonly negotiation = new SerialQueue()
   private readonly listeners = new Set<Listener>()
@@ -89,17 +90,22 @@ export class CallSession {
   readonly joinedAt = Date.now()
 
   private readonly engine: Engine
+  private readonly space: SpaceClient
+  private readonly me: string
   readonly channelId: string
   private readonly joined: CallJoinResponse
   private readonly mic: MediaStreamTrack
 
   private constructor(
     engine: Engine,
+    space: SpaceClient,
     channelId: string,
     joined: CallJoinResponse,
     mic: MediaStreamTrack,
   ) {
     this.engine = engine
+    this.space = space
+    this.me = space.mdid
     this.channelId = channelId
     this.joined = joined
     this.mic = mic
@@ -117,7 +123,7 @@ export class CallSession {
       data: {
         keyProviderOptions: {
           sharedKey: false,
-          ratchetSalt: 'exedra-call-v1',
+          ratchetSalt: 'exedra-call-v2',
           ratchetWindowSize: 0,
           failureTolerance: -1,
           keyringSize: KEYRING_SIZE,
@@ -128,7 +134,7 @@ export class CallSession {
     })
     this.worker.postMessage({
       kind: 'enable',
-      data: { participantIdentity: engine.device.deviceId, enabled: true, local: true },
+      data: { participantIdentity: this.me, enabled: true, local: true },
     })
   }
 
@@ -136,11 +142,17 @@ export class CallSession {
     return this.joined.limits
   }
 
-  static async join(engine: Engine, channelId: string): Promise<CallSession> {
+  get spaceId(): string {
+    return this.space.spaceId
+  }
+
+  static async join(engine: Engine, spaceId: string, channelId: string): Promise<CallSession> {
     if (!callsSupported()) throw new Error('unsupported')
-    if (!engine.hasGroup(channelId)) {
-      await engine.syncChannel(channelId)
-      if (!engine.hasGroup(channelId)) throw new Error('not_ready')
+    const space = engine.space(spaceId)
+    if (!space) throw new Error('not_ready')
+    if (!space.hasGroup()) {
+      await space.sync()
+      if (!space.hasGroup()) throw new Error('not_ready')
     }
     const media = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -148,12 +160,12 @@ export class CallSession {
     const mic = media.getAudioTracks()[0]!
     let joined: CallJoinResponse
     try {
-      joined = await api.post<CallJoinResponse>(`/calls/${channelId}/join`)
+      joined = await space.call<CallJoinResponse>('POST', `/c/${channelId}/call/join`)
     } catch (err) {
       mic.stop()
       throw err
     }
-    const session = new CallSession(engine, channelId, joined, mic)
+    const session = new CallSession(engine, space, channelId, joined, mic)
     try {
       await session.start()
     } catch (err) {
@@ -168,7 +180,7 @@ export class CallSession {
     await this.publish('audio', this.mic, new MediaStream([this.mic]))
     this.heartbeat = setInterval(() => void this.beat(), HEARTBEAT_MS)
     this.unsubscribeEpoch = this.engine.onEpochChange((id) => {
-      if (id === this.channelId) void this.updateKeys()
+      if (id === this.space.spaceId) void this.updateKeys()
     })
     let lastParticipants: CallParticipant[] | undefined
     const check = () => {
@@ -191,6 +203,7 @@ export class CallSession {
 
   snapshot(): CallSnapshot {
     return {
+      spaceId: this.space.spaceId,
       channelId: this.channelId,
       joinedAt: this.joinedAt,
       muted: this.muted,
@@ -208,8 +221,8 @@ export class CallSession {
 
   // ---------- Keys ----------
 
-  private async setKey(deviceId: string): Promise<void> {
-    const derived = await this.engine.callKey(this.channelId, deviceId)
+  private async setKey(mdid: string): Promise<void> {
+    const derived = await this.space.callKey(this.channelId, mdid)
     if (!derived) return
     const material = await crypto.subtle.importKey(
       'raw',
@@ -222,19 +235,19 @@ export class CallSession {
     this.worker.postMessage({
       kind: 'setKey',
       data: {
-        participantIdentity: deviceId,
-        isPublisher: deviceId === this.engine.device.deviceId,
+        participantIdentity: mdid,
+        isPublisher: mdid === this.me,
         key: material,
         keyIndex: derived.epoch % KEYRING_SIZE,
         updateCurrentKeyIndex: true,
       },
     })
-    this.keyed.add(deviceId)
+    this.keyed.add(mdid)
   }
 
   private async updateKeys(): Promise<void> {
-    const ids = new Set([this.engine.device.deviceId, ...this.keyed])
-    for (const p of store.get().calls[this.channelId] ?? []) ids.add(p.deviceId)
+    const ids = new Set([this.me, ...this.keyed])
+    for (const p of store.get().calls[this.channelId] ?? []) ids.add(p.mdid)
     for (const id of ids) await this.setKey(id)
   }
 
@@ -243,8 +256,8 @@ export class CallSession {
   private attachSender(sender: RTCRtpSender, kind: TrackKind): void {
     const options = {
       kind: 'encode',
-      participantIdentity: this.engine.device.deviceId,
-      trackId: `${this.engine.device.deviceId}-${kind}`,
+      participantIdentity: this.me,
+      trackId: `${this.me}-${kind}`,
       codec: kind === 'audio' ? undefined : 'vp8',
       hasPacketTrailer: false,
     }
@@ -261,13 +274,13 @@ export class CallSession {
 
   private attachReceiver(
     receiver: RTCRtpReceiver,
-    deviceId: string,
+    mdid: string,
     kind: TrackKind,
     mid: string,
   ): void {
     const options = {
       kind: 'decode',
-      participantIdentity: deviceId,
+      participantIdentity: mdid,
       trackId: `recv-${mid}`,
       codec: kind === 'audio' ? undefined : 'vp8',
       encrypted: true,
@@ -311,7 +324,7 @@ export class CallSession {
       this.attachSender(transceiver.sender, kind)
       const offer = await this.pc.createOffer()
       await this.pc.setLocalDescription(offer)
-      const res = await api.post<{ sdp: string }>(`/calls/${this.channelId}/push`, {
+      const res = await this.space.call<{ sdp: string }>('POST', `/c/${this.channelId}/call/push`, {
         sdp: this.pc.localDescription!.sdp,
         tracks: [{ mid: transceiver.mid!, kind }],
       })
@@ -331,18 +344,22 @@ export class CallSession {
       sent.transceiver.stop()
       const offer = await this.pc.createOffer()
       await this.pc.setLocalDescription(offer)
-      const res = await api.post<{ sdp: string | null }>(`/calls/${this.channelId}/close`, {
-        mids: mid ? [mid] : [],
-        sdp: this.pc.localDescription!.sdp,
-      })
+      const res = await this.space.call<{ sdp: string | null }>(
+        'POST',
+        `/c/${this.channelId}/call/close`,
+        {
+          mids: mid ? [mid] : [],
+          sdp: this.pc.localDescription!.sdp,
+        },
+      )
       if (res.sdp) await this.pc.setRemoteDescription({ type: 'answer', sdp: res.sdp })
       this.emit()
     })
   }
 
   private async reportState(): Promise<void> {
-    await api
-      .post(`/calls/${this.channelId}/state`, {
+    await this.space
+      .call('POST', `/c/${this.channelId}/call/state`, {
         muted: this.muted,
         camera: this.sent.has('video'),
         screen: this.sent.has('screen'),
@@ -402,13 +419,12 @@ export class CallSession {
   private reconcile(participants: CallParticipant[]): Promise<void> {
     return this.negotiation.run(async () => {
       if (this.closed) return
-      const me = this.engine.device.deviceId
-      for (const p of participants) if (!this.keyed.has(p.deviceId)) await this.setKey(p.deviceId)
-      const wanted = new Map<string, { deviceId: string; kind: TrackKind }>()
+      const me = this.me
+      for (const p of participants) if (!this.keyed.has(p.mdid)) await this.setKey(p.mdid)
+      const wanted = new Map<string, { mdid: string; kind: TrackKind }>()
       for (const p of participants) {
-        if (p.deviceId === me) continue
-        for (const kind of p.tracks)
-          wanted.set(`${p.deviceId}:${kind}`, { deviceId: p.deviceId, kind })
+        if (p.mdid === me) continue
+        for (const kind of p.tracks) wanted.set(`${p.mdid}:${kind}`, { mdid: p.mdid, kind })
       }
       const gone = [...this.pulled.entries()].filter(([key]) => !wanted.has(key))
       if (gone.length > 0) {
@@ -417,26 +433,30 @@ export class CallSession {
           this.pulled.delete(key)
           this.remote.delete(mid)
         }
-        await api.post(`/calls/${this.channelId}/close`, { mids }).catch(() => undefined)
+        await this.space
+          .call('POST', `/c/${this.channelId}/call/close`, { mids })
+          .catch(() => undefined)
         this.emit()
       }
       const add = [...wanted.entries()].filter(([key]) => !this.pulled.has(key)).map(([, v]) => v)
       if (add.length === 0) return
       let res: PullResponse
       try {
-        res = await api.post<PullResponse>(`/calls/${this.channelId}/pull`, { tracks: add })
+        res = await this.space.call<PullResponse>('POST', `/c/${this.channelId}/call/pull`, {
+          tracks: add,
+        })
       } catch {
         return
       }
       for (const t of res.tracks) {
-        this.midInfo.set(t.mid, { deviceId: t.deviceId, kind: t.kind })
-        this.pulled.set(`${t.deviceId}:${t.kind}`, t.mid)
+        this.midInfo.set(t.mid, { mdid: t.mdid, kind: t.kind })
+        this.pulled.set(`${t.mdid}:${t.kind}`, t.mid)
       }
       if (res.sdp) {
         await this.pc.setRemoteDescription({ type: 'offer', sdp: res.sdp })
         const answer = await this.pc.createAnswer()
         await this.pc.setLocalDescription(answer)
-        await api.post(`/calls/${this.channelId}/renegotiate`, {
+        await this.space.call('POST', `/c/${this.channelId}/call/renegotiate`, {
           sdp: this.pc.localDescription!.sdp,
         })
       }
@@ -448,14 +468,17 @@ export class CallSession {
     if (!mid) return
     const info = this.midInfo.get(mid)
     if (!info) return
-    this.attachReceiver(ev.receiver, info.deviceId, info.kind, mid)
+    this.attachReceiver(ev.receiver, info.mdid, info.kind, mid)
     this.remote.set(mid, { mid, ...info, stream: new MediaStream([ev.track]) })
     this.emit()
   }
 
   private async beat(): Promise<void> {
     try {
-      const res = await api.post<{ budgetExceeded: boolean }>(`/calls/${this.channelId}/heartbeat`)
+      const res = await this.space.call<{ budgetExceeded: boolean }>(
+        'POST',
+        `/c/${this.channelId}/call/heartbeat`,
+      )
       if (res.budgetExceeded) {
         this.error = 'budget_exceeded'
         await this.leave()
@@ -477,7 +500,7 @@ export class CallSession {
     this.remote.clear()
     this.pc.close()
     this.worker.terminate()
-    await api.post(`/calls/${this.channelId}/leave`).catch(() => undefined)
+    await this.space.call('POST', `/c/${this.channelId}/call/leave`).catch(() => undefined)
     this.emit()
   }
 

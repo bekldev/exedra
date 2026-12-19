@@ -6,12 +6,17 @@ import {
   useRef,
   useState,
 } from 'react'
-import { Check, Menu, UserPlus, Users } from 'lucide-react'
-import { type ChannelInfo, type GuildSnapshot, MAX_TEXT_LENGTH } from '@exedra/protocol'
+import { Check, Menu, ShieldAlert, UserPlus, Users } from 'lucide-react'
+import { MAX_TEXT_LENGTH } from '@exedra/protocol'
 import { Avatar } from '../components/Avatar.tsx'
 import { type MessageKey, formatDay, formatTime, t } from '../i18n/index.ts'
-import { errorKey, useEngine, useNames } from '../lib/hooks.ts'
-import { type ChatMessage, useApp } from '../lib/store.ts'
+import { dmPeer, errorKey, useDmName, useEngine, useNames, useVerified } from '../lib/hooks.ts'
+import {
+  type ChannelView as ChannelInfo,
+  type ChatMessage,
+  type SpaceView,
+  useApp,
+} from '../lib/store.ts'
 import { InviteDialog, SafetyCodeDialog } from './Dialogs.tsx'
 import { MemberPanel } from './MemberPanel.tsx'
 
@@ -20,16 +25,19 @@ const EMPTY: ChatMessage[] = []
 function MessageItem({
   message,
   own,
+  canDelete,
   name,
   onEdit,
   onDelete,
 }: {
   message: ChatMessage
   own: boolean
+  canDelete: boolean
   name: string
   onEdit: () => void
   onDelete: () => void
 }) {
+  const readable = !message.undecryptable && !message.pending
   return (
     <article className={`msg${own ? ' own' : ''}`} aria-label={t('message.from', { name })}>
       <Avatar name={name} self={own} />
@@ -38,11 +46,19 @@ function MessageItem({
           <span className="name">{name}</span>
           <time dateTime={new Date(message.ts).toISOString()}>{formatTime(message.ts)}</time>
           {message.edited ? <span className="label-md muted">{t('message.edited')}</span> : null}
-          {own && !message.undecryptable ? (
+          {message.unverified && readable ? (
+            <span className="label-md error-text" title={t('message.unverifiedHint')}>
+              <ShieldAlert size={12} strokeWidth={1.5} aria-hidden="true" />{' '}
+              {t('message.unverified')}
+            </span>
+          ) : null}
+          {(own && readable) || canDelete ? (
             <span className="msg-actions">
-              <button type="button" className="btn btn-ghost btn-small" onClick={onEdit}>
-                {t('message.edit')}
-              </button>
+              {own && readable ? (
+                <button type="button" className="btn btn-ghost btn-small" onClick={onEdit}>
+                  {t('message.edit')}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="btn btn-ghost btn-small error-text"
@@ -53,7 +69,9 @@ function MessageItem({
             </span>
           ) : null}
         </div>
-        {message.undecryptable ? (
+        {message.pending ? (
+          <p className="msg-text undecryptable">{t('message.pending')}</p>
+        ) : message.undecryptable ? (
           <p className="msg-text undecryptable">{t('message.undecryptable')}</p>
         ) : (
           <p className="msg-text">{message.body}</p>
@@ -64,22 +82,24 @@ function MessageItem({
 }
 
 export function ChannelView({
-  channelId,
-  guild,
+  space,
   channel,
   onMenu,
 }: {
-  channelId: string
-  guild?: GuildSnapshot
-  channel?: ChannelInfo
+  space: SpaceView
+  channel: ChannelInfo
   onMenu: () => void
 }) {
   const engine = useEngine()
   const names = useNames()
-  const me = useApp((s) => s.me)!
+  const dmName = useDmName()
+  const isVerified = useVerified()
+  const channelId = channel.id
+  const spaceId = space.spaceId
   const messages = useApp((s) => s.messages[channelId] ?? EMPTY)
-  const status = useApp((s) => s.status[channelId])
-  const verified = useApp((s) => s.verified)
+  const more = useApp((s) => s.more[channelId] ?? false)
+  const status = useApp((s) => s.status[spaceId])
+  const [loadingOlder, setLoadingOlder] = useState(false)
   const [draft, setDraft] = useState('')
   const [editing, setEditing] = useState<ChatMessage | null>(null)
   const [error, setError] = useState<MessageKey | null>(null)
@@ -91,16 +111,37 @@ export function ChannelView({
   const timeline = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
 
-  const dm = !guild ? me.dms.find((d) => d.channelId === channelId) : undefined
-  const title = guild && channel ? `# ${channel.name}` : (dm?.peerName ?? '')
-  const target = guild && channel ? `#${channel.name}` : (dm?.peerName ?? '')
-  const canManage = guild && (guild.myRole === 'owner' || guild.myRole === 'admin')
-  const ready = status === 'ready' || engine.hasGroup(channelId)
+  const guild = space.kind === 'guild' ? space : undefined
+  const dm = space.kind === 'dm' ? space : undefined
+  const peer = dm ? dmPeer(dm) : null
+  const peerVerified = !!peer && isVerified(spaceId, peer.memberId)
+  const channelName = channel.name ?? '…'
+  const title = guild ? `# ${channelName}` : dmName(spaceId)
+  const target = guild ? `#${channelName}` : dmName(spaceId)
+  const canManage = space.myRole === 'owner' || space.myRole === 'admin'
+  const ready = status === 'ready'
+  const newest = messages.length ? messages[messages.length - 1]!.seq : 0
 
   useLayoutEffect(() => {
     const el = timeline.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [messages.length])
+  }, [newest])
+
+  const loadOlder = async () => {
+    const el = timeline.current
+    const fromBottom = el ? el.scrollHeight - el.scrollTop : 0
+    setLoadingOlder(true)
+    try {
+      await engine.loadOlder(spaceId, channelId)
+    } catch (err) {
+      setError(errorKey(err))
+    } finally {
+      setLoadingOlder(false)
+      requestAnimationFrame(() => {
+        if (el) el.scrollTop = el.scrollHeight - fromBottom
+      })
+    }
+  }
 
   useEffect(() => {
     input.current?.focus()
@@ -115,16 +156,15 @@ export function ChannelView({
     setDraft('')
     try {
       if (editing) {
-        await engine.editText(channelId, editing, body)
+        await engine.editText(spaceId, channelId, editing, body)
         setEditing(null)
       } else {
-        await engine.sendText(channelId, body)
+        await engine.sendText(spaceId, channelId, body)
       }
     } catch (err) {
       setDraft(before)
-      setError(
-        err instanceof Error && err.message === 'not_ready' ? 'channel.notReady' : errorKey(err),
-      )
+      const key = errorKey(err)
+      setError(key === 'error.notReady' ? 'channel.notReady' : key)
     }
   }
 
@@ -155,25 +195,27 @@ export function ChannelView({
             <h1 className="headline-md">{title}</h1>
             {dm ? (
               <p className="body-sm muted">
-                {verified[dm.peerId] ? t('safety.verified') : t('dm.subtitle')}
+                {peerVerified
+                  ? t('safety.verified')
+                  : peer
+                    ? t('dm.subtitle')
+                    : t('dm.pendingHint')}
               </p>
             ) : null}
           </div>
         </div>
         <div className="actions">
-          {dm ? (
+          {dm && peer ? (
             <button
               type="button"
               className="btn btn-secondary btn-small"
               onClick={() => setSafetyOpen(true)}
             >
-              {verified[dm.peerId] ? (
-                <Check size={14} strokeWidth={1.5} aria-hidden="true" />
-              ) : null}
+              {peerVerified ? <Check size={14} strokeWidth={1.5} aria-hidden="true" /> : null}
               {t('safety.check')}
             </button>
           ) : null}
-          {canManage ? (
+          {guild && canManage ? (
             <button
               type="button"
               className="btn btn-secondary btn-small"
@@ -191,7 +233,7 @@ export function ChannelView({
               onClick={() => setShowMembers((v) => !v)}
             >
               <Users size={14} strokeWidth={1.5} aria-hidden="true" />
-              {t('members.toggle', { count: guild.members.length })}
+              {t('members.toggle', { count: guild.members.filter((m) => !m.left).length })}
             </button>
           ) : null}
         </div>
@@ -203,12 +245,24 @@ export function ChannelView({
         <div className="call" aria-label={t('channel.history')}>
           <div className="timeline" ref={timeline}>
             <div className="timeline-inner">
+              {more ? (
+                <div className="row" style={{ justifyContent: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-small"
+                    onClick={() => void loadOlder()}
+                    disabled={loadingOlder}
+                  >
+                    {loadingOlder ? t('common.loading') : t('channel.loadOlder')}
+                  </button>
+                </div>
+              ) : null}
               {messages.length === 0 ? (
                 <div className="empty">
                   <h2 className="title-lg">
-                    {guild && channel
-                      ? t('channel.welcome', { name: channel.name })
-                      : t('dm.welcome', { name: dm?.peerName ?? '' })}
+                    {guild
+                      ? t('channel.welcome', { name: channelName })
+                      : t('dm.welcome', { name: dmName(spaceId) })}
                   </h2>
                   <p className="body-sm muted">
                     {status === 'waiting'
@@ -228,8 +282,9 @@ export function ChannelView({
                       {sep ? <div className="day-sep">{day}</div> : null}
                       <MessageItem
                         message={m}
-                        own={m.senderUserId === me.userId}
-                        name={names(m.senderUserId)}
+                        own={m.memberId === space.myMemberId}
+                        canDelete={m.memberId === space.myMemberId || canManage}
+                        name={names(m.memberId)}
                         onEdit={() => {
                           setEditing(m)
                           setDraft(m.body)
@@ -237,7 +292,7 @@ export function ChannelView({
                         }}
                         onDelete={() =>
                           void engine
-                            .deleteMessage(channelId, m)
+                            .deleteMessage(spaceId, channelId, m)
                             .catch((err: unknown) => setError(errorKey(err)))
                         }
                       />
@@ -290,17 +345,17 @@ export function ChannelView({
           </div>
         </div>
         {guild && showMembers ? (
-          <MemberPanel guild={guild} channelId={channelId} onClose={() => setShowMembers(false)} />
+          <MemberPanel space={guild} onClose={() => setShowMembers(false)} />
         ) : null}
       </div>
       {inviteOpen && guild ? (
-        <InviteDialog guildId={guild.id} onClose={() => setInviteOpen(false)} />
+        <InviteDialog spaceId={guild.spaceId} onClose={() => setInviteOpen(false)} />
       ) : null}
-      {safetyOpen && dm ? (
+      {safetyOpen && dm && peer ? (
         <SafetyCodeDialog
-          peerId={dm.peerId}
-          peerName={dm.peerName}
-          channelId={channelId}
+          spaceId={spaceId}
+          memberId={peer.memberId}
+          name={dmName(spaceId)}
           onClose={() => setSafetyOpen(false)}
         />
       ) : null}

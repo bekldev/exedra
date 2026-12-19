@@ -3,6 +3,7 @@ import { t, useLang } from './i18n/index.ts'
 import { bootstrap } from './lib/session.ts'
 import { parseRoute, store, useApp } from './lib/store.ts'
 import { LinkDevice } from './screens/LinkDevice.tsx'
+import { Locked } from './screens/Locked.tsx'
 import { Welcome } from './screens/Welcome.tsx'
 import { Workspace } from './screens/Workspace.tsx'
 
@@ -44,6 +45,8 @@ export function App() {
       </>
     )
   }
+
+  if (phase === 'locked') return <Locked />
 
   return <Workspace />
 }

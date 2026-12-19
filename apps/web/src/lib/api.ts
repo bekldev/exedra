@@ -1,4 +1,4 @@
-import { API_PREFIX } from '@exedra/protocol'
+import { ACCOUNT_PREFIX, API_PREFIX } from '@exedra/protocol'
 
 export class ApiError extends Error {
   readonly status: number
@@ -12,13 +12,26 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+interface RequestOptions {
+  /** Member token for space routes. Space requests never carry the account cookie. */
+  token?: string
+}
+
+async function request<T>(
+  method: string,
+  url: string,
+  body: unknown,
+  options: RequestOptions = {},
+): Promise<T> {
+  const headers: Record<string, string> = {}
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (options.token) headers.Authorization = `Bearer ${options.token}`
   let res: Response
   try {
-    res = await fetch(API_PREFIX + path, {
+    res = await fetch(url, {
       method,
-      credentials: 'same-origin',
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+      credentials: options.token === undefined ? 'same-origin' : 'omit',
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     })
   } catch {
@@ -33,7 +46,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   if (!res.ok) {
     const code = (data as { error?: string } | undefined)?.error ?? 'internal'
-    if (res.status === 401) unauthorizedHandler?.()
+    if (res.status === 401 && options.token === undefined) unauthorizedHandler?.()
     throw new ApiError(res.status, code)
   }
   return data as T
@@ -41,15 +54,33 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 let unauthorizedHandler: (() => void) | null = null
 
+/** Called when the account session ends, for example after the device was removed elsewhere. */
 export function onUnauthorized(handler: () => void): void {
   unauthorizedHandler = handler
 }
 
+/** Account routes. The session cookie is scoped to these paths. */
 export const api = {
-  get: <T>(path: string) => request<T>('GET', path),
-  post: <T>(path: string, body: unknown = {}) => request<T>('POST', path, body),
-  patch: <T>(path: string, body: unknown) => request<T>('PATCH', path, body),
-  del: <T>(path: string) => request<T>('DELETE', path),
+  get: <T>(path: string) => request<T>('GET', ACCOUNT_PREFIX + path, undefined),
+  post: <T>(path: string, body: unknown = {}) => request<T>('POST', ACCOUNT_PREFIX + path, body),
+  put: <T>(path: string, body: unknown) => request<T>('PUT', ACCOUNT_PREFIX + path, body),
+  del: <T>(path: string) => request<T>('DELETE', ACCOUNT_PREFIX + path, undefined),
+}
+
+/** Space routes without a member token: creating, joining and signing in to a space. */
+export function spaceRequest<T>(method: string, spaceId: string, path: string, body?: unknown) {
+  return request<T>(method, `${API_PREFIX}/s/${spaceId}${path}`, body, { token: '' })
+}
+
+/** Space routes as a member. */
+export function memberRequest<T>(
+  token: string,
+  method: string,
+  spaceId: string,
+  path: string,
+  body?: unknown,
+) {
+  return request<T>(method, `${API_PREFIX}/s/${spaceId}${path}`, body, { token })
 }
 
 export function isApiError(err: unknown, code?: string): err is ApiError {

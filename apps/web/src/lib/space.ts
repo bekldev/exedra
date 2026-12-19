@@ -1,0 +1,1198 @@
+import {
+  CIPHERSUITES,
+  type CiphersuiteName,
+  type DeviceRegistration,
+  type DmInvite,
+  Handover as HandoverSchema,
+  type HandshakeItem,
+  type KeyringSpace,
+  LIMITS,
+  type MailboxItem,
+  type MemberRegistration,
+  type MemberToken,
+  type MessagesPage,
+  type MlsStatus,
+  type Role,
+  type SpaceEvent,
+  type SpaceKind,
+  type SpaceMember,
+  type SpaceSnapshot,
+  type StoredMessage,
+  type SyncResponse,
+  type WelcomeItem,
+  decodeJson,
+  encodeJson,
+  fromBase64Url,
+  randomId,
+  toBase64Url,
+} from '@exedra/protocol'
+import {
+  type AddRequest,
+  type DeviceKeys,
+  type GroupHandle,
+  type SafetyCode,
+  type StoredKeyPackage,
+  certifyDevice,
+  checkJoinProof,
+  commitMembershipChanges,
+  createInviteSecret,
+  createKeyPackages,
+  createMailboxKey,
+  createSigningKey,
+  createSpaceGroup,
+  createSpaceKey,
+  decodeGroup,
+  decryptMessage,
+  deriveDeviceKeys,
+  deriveMdid,
+  encodeGroup,
+  encryptApplication,
+  encryptMessage,
+  exportCallKey,
+  groupEpoch,
+  groupIdFor,
+  hashSecret,
+  inviteParts,
+  inviteProofKey,
+  joinFromWelcome,
+  memberSafetyCode,
+  openChannelName,
+  openInviteKey,
+  openMailbox,
+  openProfile,
+  openSpaceName,
+  processIncoming,
+  randomKey,
+  sealChannelName,
+  sealInviteKey,
+  sealInvitePreview,
+  sealProfile,
+  sealSpaceName,
+  signMemberKeys,
+  signWithDevice,
+  verifyDeviceCert,
+  verifyMemberKeys,
+} from '@exedra/crypto'
+import { isApiError, memberRequest, spaceRequest } from './api.ts'
+import type { SecureStore } from './db.ts'
+import type { Keyring } from './keyring.ts'
+import {
+  type ChannelView,
+  type ChatMessage,
+  type MemberView,
+  type SpaceStatus,
+  type SpaceView,
+  store,
+} from './store.ts'
+
+const KEY_PACKAGE_TARGET = 4
+const KEY_PACKAGE_BATCH = 6
+const PAGE_SIZE = 50
+const TOKEN_MARGIN_MS = 60_000
+
+/** What a space needs from the rest of the client. */
+export interface SpaceHost {
+  readonly keyring: Keyring
+  readonly db: SecureStore
+  readonly deviceId: string
+  seed(): string
+  displayName(): string
+  activeChannel(): string | null
+  /** The account is no longer a member of this space. */
+  removed(spaceId: string): void
+  epochChanged(spaceId: string): void
+  mailbox(spaceId: string): void
+}
+
+interface LocalGroup {
+  generation: number
+  cursor: number
+  group: GroupHandle
+}
+
+interface StoredGroup {
+  generation: number
+  cursor: number
+  state: Uint8Array
+}
+
+class Queue {
+  private tail: Promise<unknown> = Promise.resolve()
+  run<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(task, task)
+    this.tail = next.catch(() => undefined)
+    return next
+  }
+}
+
+/** Raised when this device cannot act in the space yet because a key is still on its way. */
+export class NotReadyError extends Error {
+  override name = 'NotReadyError'
+  constructor() {
+    super('not_ready')
+  }
+}
+
+/** A fresh membership for a space this account is about to create or join. */
+export async function prepareMembership(
+  spaceId: string,
+  kind: SpaceKind,
+  keys: string[],
+  extra: Partial<Pick<KeyringSpace, 'proofKey' | 'peer'>> & { ledger?: Record<string, string> },
+): Promise<{ item: KeyringSpace; member: MemberRegistration }> {
+  const memberId = randomId()
+  const secret = randomKey()
+  const memberKey = createSigningKey()
+  const mailboxKey = await createMailboxKey()
+  const item: KeyringSpace = {
+    v: 2,
+    t: 'space',
+    spaceId,
+    kind,
+    memberId,
+    secrets: [secret],
+    memberKey,
+    mailboxKey,
+    keys,
+    ledger: { ...extra.ledger, [memberId]: memberKey.pub },
+    joinedAt: Date.now(),
+    ...(extra.proofKey ? { proofKey: extra.proofKey } : {}),
+    ...(extra.peer ? { peer: extra.peer } : {}),
+  }
+  const member: MemberRegistration = {
+    memberId,
+    secretHash: hashSecret(secret),
+    signingKey: memberKey.pub,
+    mailboxKey: mailboxKey.pub,
+    keySig: signMemberKeys(memberKey.priv, spaceId, memberId, mailboxKey.pub),
+  }
+  return { item, member }
+}
+
+export function sortMessages(list: ChatMessage[]): ChatMessage[] {
+  return [...list].sort((a, b) => a.seq - b.seq)
+}
+
+/**
+ * One space as seen by this device: its member token, snapshot and decrypted names, the MLS
+ * group that hands over space keys, and the channels' message history.
+ */
+export class SpaceClient {
+  readonly spaceId: string
+  snapshot: SpaceSnapshot | null = null
+  private readonly host: SpaceHost
+  private token: { value: string; expiresAt: number } | null = null
+  private tokenPromise: Promise<string> | null = null
+  private local: LocalGroup | null | undefined = undefined
+  private readonly keyPackages = new Map<string, StoredKeyPackage>()
+  private readonly queue = new Queue()
+  private readonly pendingRaw = new Map<string, { channelId: string; message: StoredMessage }>()
+  private deviceCache: DeviceKeys | null = null
+  private pendingSync: Promise<void> | null = null
+  private stopped = false
+
+  constructor(host: SpaceHost, spaceId: string) {
+    this.host = host
+    this.spaceId = spaceId
+  }
+
+  get item(): KeyringSpace {
+    const item = this.host.keyring.getSpace(this.spaceId)
+    if (!item) throw new Error('space is no longer in the keyring')
+    return item
+  }
+
+  get keys(): string[] {
+    return this.item.keys
+  }
+
+  get mdid(): string {
+    return deriveMdid(this.host.seed(), this.spaceId, this.host.deviceId)
+  }
+
+  get device(): DeviceKeys {
+    const item = this.item
+    if (!this.deviceCache || this.deviceCache.memberId !== item.memberId) {
+      this.deviceCache = deriveDeviceKeys(
+        this.host.seed(),
+        this.spaceId,
+        this.host.deviceId,
+        item.memberId,
+        this.mdid,
+      )
+    }
+    return this.deviceCache
+  }
+
+  status(): SpaceStatus {
+    if (!this.snapshot) return 'syncing'
+    const keys = this.keys
+    return keys.length > 0 && keys.length - 1 >= this.snapshot.mls.keyIndex ? 'ready' : 'waiting'
+  }
+
+  hasGroup(): boolean {
+    return !!this.local
+  }
+
+  stop(): void {
+    this.stopped = true
+  }
+
+  async start(): Promise<void> {
+    for (const kp of await this.host.db.list<StoredKeyPackage>(`kp:${this.spaceId}:`)) {
+      this.keyPackages.set(kp.ref, kp)
+    }
+    await this.loadGroup()
+  }
+
+  // ---------- Member token ----------
+
+  async getToken(): Promise<string> {
+    if (this.token && this.token.expiresAt - Date.now() > TOKEN_MARGIN_MS) return this.token.value
+    this.tokenPromise ??= this.authenticate().finally(() => {
+      this.tokenPromise = null
+    })
+    return this.tokenPromise
+  }
+
+  /** A token, 'unregistered' if the secret is right but this device is unknown, or null. */
+  private async tryAuth(): Promise<string | 'unregistered' | null> {
+    const item = this.item
+    for (const secret of item.secrets) {
+      try {
+        const res = await spaceRequest<MemberToken>('POST', this.spaceId, '/auth', {
+          memberId: item.memberId,
+          secret,
+          mdid: this.mdid,
+        })
+        this.token = { value: res.token, expiresAt: res.expiresAt }
+        return res.token
+      } catch (err) {
+        if (isApiError(err, 'forbidden')) return 'unregistered'
+        if (!isApiError(err, 'unauthorized')) throw err
+      }
+    }
+    return null
+  }
+
+  private async authenticate(): Promise<string> {
+    const unauthorized = () => Object.assign(new Error('unauthorized'), { code: 'unauthorized' })
+    const token = await this.tryAuth()
+    if (token === null) throw unauthorized()
+    if (token !== 'unregistered') return token
+    await this.registerDevice()
+    const again = await this.tryAuth()
+    if (again === null || again === 'unregistered') throw unauthorized()
+    return again
+  }
+
+  /** Space request with this device's member token, renewed once if it has expired. */
+  async call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const token = await this.getToken()
+    try {
+      return await memberRequest<T>(token, method, this.spaceId, path, body)
+    } catch (err) {
+      if (!isApiError(err, 'unauthorized')) throw err
+      this.token = null
+      return memberRequest<T>(await this.getToken(), method, this.spaceId, path, body)
+    }
+  }
+
+  // ---------- Device registration and key packages ----------
+
+  private async storeKeyPackages(items: StoredKeyPackage[]): Promise<void> {
+    for (const kp of items) {
+      this.keyPackages.set(kp.ref, kp)
+      await this.host.db.put(`kp:${this.spaceId}:${kp.ref}`, kp)
+    }
+  }
+
+  /** Registration data for this device, with new key packages for every ciphersuite. */
+  async registration(): Promise<DeviceRegistration> {
+    await this.host.db.deletePrefix(`kp:${this.spaceId}:`)
+    await this.host.db.deletePrefix(`kplr:${this.spaceId}:`)
+    this.keyPackages.clear()
+    const device = this.device
+    const keyPackages: DeviceRegistration['keyPackages'] = []
+    for (const suite of CIPHERSUITES) {
+      const normal = await createKeyPackages(device, suite, 3, false)
+      const lastResort = await createKeyPackages(device, suite, 1, true)
+      await this.storeKeyPackages([...normal.stored, ...lastResort.stored])
+      keyPackages.push(...normal.upload, ...lastResort.upload)
+      await this.host.db.put(`kplr:${this.spaceId}:${suite}`, true)
+    }
+    const item = this.item
+    const signatureKey = toBase64Url(device.signaturePublicKey)
+    return {
+      mdid: this.mdid,
+      signatureKey,
+      cert: certifyDevice(
+        item.memberKey.priv,
+        this.spaceId,
+        item.memberId,
+        this.mdid,
+        signatureKey,
+      ),
+      keyPackages,
+    }
+  }
+
+  /**
+   * Registers this device with the member secret. A device that was registered before gets new
+   * key packages, and the group removes and adds it again.
+   */
+  async registerDevice(): Promise<void> {
+    await this.dropGroup()
+    const device = await this.registration()
+    const item = this.item
+    let last: unknown = null
+    for (const secret of item.secrets) {
+      try {
+        await spaceRequest('POST', this.spaceId, '/devices', {
+          memberId: item.memberId,
+          secret,
+          device,
+        })
+        return
+      } catch (err) {
+        last = err
+        if (!isApiError(err, 'unauthorized')) throw err
+      }
+    }
+    throw last
+  }
+
+  private async ensureKeyPackages(suite: CiphersuiteName): Promise<void> {
+    const { counts } = await this.call<{ counts: Record<string, number> }>('GET', '/key-packages')
+    if ((counts[suite] ?? 0) >= KEY_PACKAGE_TARGET) return
+    const normal = await createKeyPackages(this.device, suite, KEY_PACKAGE_BATCH, false)
+    await this.storeKeyPackages(normal.stored)
+    const items = [...normal.upload]
+    const lrSlot = `kplr:${this.spaceId}:${suite}`
+    const needsLastResort = (await this.host.db.get<boolean>(lrSlot)) !== true
+    if (needsLastResort) {
+      const lastResort = await createKeyPackages(this.device, suite, 1, true)
+      await this.storeKeyPackages(lastResort.stored)
+      items.push(...lastResort.upload)
+    }
+    await this.call('POST', '/key-packages', { keyPackages: items })
+    if (needsLastResort) await this.host.db.put(lrSlot, true)
+  }
+
+  // ---------- Snapshot and decrypted views ----------
+
+  async refresh(): Promise<SpaceSnapshot> {
+    const snap = await this.call<SpaceSnapshot>('GET', '')
+    this.snapshot = snap
+    await this.publish()
+    return snap
+  }
+
+  private async openName(open: () => Promise<string>): Promise<string | null> {
+    try {
+      return await open()
+    } catch {
+      return null
+    }
+  }
+
+  /** Decrypts names and profiles with the keys this device has and updates the app state. */
+  async publish(): Promise<void> {
+    const snap = this.snapshot
+    if (!snap || this.stopped) return
+    const item = this.host.keyring.getSpace(this.spaceId)
+    if (!item) return
+    const keys = item.keys
+    const id = this.spaceId
+    const name =
+      snap.name && keys.length
+        ? await this.openName(() => openSpaceName(keys, id, snap.name!))
+        : null
+    const channels: ChannelView[] = []
+    for (const c of snap.channels) {
+      channels.push({
+        id: c.id,
+        kind: c.kind,
+        position: c.position,
+        name:
+          c.name && keys.length
+            ? await this.openName(() => openChannelName(keys, id, c.id, c.name!))
+            : null,
+      })
+    }
+    channels.sort((a, b) => a.position - b.position)
+    const members: MemberView[] = []
+    for (const m of snap.members) {
+      const profile =
+        m.profile && keys.length
+          ? await openProfile(keys, id, m.memberId, m.profile).catch(() => null)
+          : null
+      members.push({
+        memberId: m.memberId,
+        role: m.role,
+        name: profile?.displayName ?? null,
+        signingKey: item.ledger[m.memberId] ?? m.signingKey,
+        left: m.left,
+        deviceCount: m.devices.filter((d) => !d.removed).length,
+      })
+    }
+    const me = members.find((m) => m.memberId === item.memberId)
+    const view: SpaceView = {
+      spaceId: id,
+      kind: snap.kind,
+      name,
+      myMemberId: item.memberId,
+      myRole: me?.role ?? 'member',
+      members,
+      channels,
+      peer: item.peer ?? null,
+      joinedAt: item.joinedAt,
+    }
+    const safety: Record<string, string> = {}
+    for (const m of members) {
+      if (m.memberId === item.memberId) continue
+      safety[`${id}:${m.memberId}`] = memberSafetyCode(
+        { memberId: item.memberId, signingKey: item.memberKey.pub },
+        { memberId: m.memberId, signingKey: m.signingKey },
+      ).fingerprint
+    }
+    const channelIds = new Set(channels.map((c) => c.id))
+    store.set((s) => {
+      const calls = Object.fromEntries(Object.entries(s.calls).filter(([k]) => !channelIds.has(k)))
+      for (const [k, v] of Object.entries(snap.calls)) if (v.length > 0) calls[k] = v
+      return {
+        spaces: { ...s.spaces, [id]: view },
+        status: { ...s.status, [id]: this.status() },
+        safety: { ...s.safety, ...safety },
+        calls,
+      }
+    })
+  }
+
+  safetyCode(memberId: string): SafetyCode | null {
+    const item = this.item
+    const member = this.snapshot?.members.find((m) => m.memberId === memberId)
+    if (!member || memberId === item.memberId) return null
+    return memberSafetyCode(
+      { memberId: item.memberId, signingKey: item.memberKey.pub },
+      { memberId, signingKey: item.ledger[memberId] ?? member.signingKey },
+    )
+  }
+
+  // ---------- Group state ----------
+
+  private async loadGroup(): Promise<LocalGroup | null> {
+    if (this.local !== undefined) return this.local
+    const stored = await this.host.db.get<StoredGroup>(`group:${this.spaceId}`)
+    this.local = stored
+      ? { generation: stored.generation, cursor: stored.cursor, group: decodeGroup(stored.state) }
+      : null
+    return this.local
+  }
+
+  private async saveGroup(local: LocalGroup): Promise<void> {
+    this.local = local
+    await this.host.db.put(`group:${this.spaceId}`, {
+      generation: local.generation,
+      cursor: local.cursor,
+      state: encodeGroup(local.group),
+    } satisfies StoredGroup)
+  }
+
+  /** Takes over the group a newly created space starts with. */
+  async adoptGroup(group: GroupHandle): Promise<void> {
+    await this.saveGroup({ generation: 0, cursor: 0, group })
+  }
+
+  private async dropGroup(): Promise<void> {
+    this.local = null
+    await this.host.db.delete(`group:${this.spaceId}`)
+  }
+
+  /** Brings the space up to date. Calls made while one is waiting to run share it. */
+  sync(): Promise<void> {
+    if (this.pendingSync) return this.pendingSync
+    const run = this.queue.run(async () => {
+      this.pendingSync = null
+      await this.syncInner()
+    })
+    this.pendingSync = run
+    return run
+  }
+
+  private async syncInner(): Promise<void> {
+    if (this.stopped) return
+    let snap = await this.refresh()
+    let local = await this.loadGroup()
+    if (local && local.generation !== snap.mls.generation) {
+      await this.dropGroup()
+      local = null
+    }
+    if (!snap.mls.initialized) {
+      const group = await createSpaceGroup(
+        this.device,
+        this.spaceId,
+        snap.mls.generation,
+        snap.mls.ciphersuite,
+      )
+      try {
+        const status = await this.call<MlsStatus>('POST', '/init', {
+          generation: snap.mls.generation,
+          ciphersuite: snap.mls.ciphersuite,
+        })
+        local = { generation: status.generation, cursor: status.lastSeq, group }
+        await this.saveGroup(local)
+      } catch (err) {
+        if (!isApiError(err, 'conflict') && !isApiError(err, 'stale_epoch')) throw err
+      }
+      snap = await this.refresh()
+    }
+    if (!local) {
+      // A device the group has added joins from its welcome.
+      await this.processWelcomes()
+      local = await this.loadGroup()
+      if (!local && snap.mls.inGroup) {
+        // Added, but without a usable welcome: this device lost its group state. Register
+        // again so the group re-adds it with fresh key packages.
+        await this.registerDevice()
+        await this.call('POST', '/rejoin')
+      }
+      snap = await this.refresh()
+    }
+    if (local && (await this.catchUp())) {
+      snap = await this.refresh()
+      const m = snap.mls
+      if (m.inGroup && (m.pendingAdds + m.pendingRemoves > 0 || m.rotationNeeded)) {
+        // Spread out the devices that all received the same event.
+        await new Promise((r) => setTimeout(r, Math.random() * 800))
+        await this.commitPending()
+      }
+    }
+    await this.ensureKeyPackages(snap.mls.ciphersuite)
+    await this.ensureProfile()
+    await this.publish()
+  }
+
+  private async applyHandover(group: GroupHandle, data: string): Promise<GroupHandle> {
+    const result = await processIncoming(group, fromBase64Url(data))
+    if (result.kind !== 'application') return result.group
+    const handover = decodeJson(HandoverSchema, result.plaintext)
+    await this.host.keyring.addSpaceKeys(this.spaceId, handover.keys, handover.ledger)
+    await this.redecryptPending()
+    return result.group
+  }
+
+  private async processWelcomes(): Promise<void> {
+    const { welcomes } = await this.call<{ welcomes: WelcomeItem[] }>('GET', '/welcomes')
+    const generation = this.snapshot?.mls.generation
+    const candidates = welcomes
+      .filter((w) => w.generation === generation)
+      .sort((a, b) => b.seq - a.seq)
+    for (const w of candidates) {
+      try {
+        const { group, usedRef } = await joinFromWelcome(
+          fromBase64Url(w.data),
+          groupIdFor(this.spaceId, w.generation),
+          (ref) => this.keyPackages.get(ref),
+        )
+        let joined = group
+        if (w.handover) joined = await this.applyHandover(joined, w.handover).catch(() => joined)
+        await this.saveGroup({ generation: w.generation, cursor: w.seq, group: joined })
+        const kp = this.keyPackages.get(usedRef)
+        if (kp && !kp.lastResort) {
+          this.keyPackages.delete(usedRef)
+          await this.host.db.delete(`kp:${this.spaceId}:${usedRef}`)
+        }
+        this.host.epochChanged(this.spaceId)
+        break
+      } catch {
+        // Stale, or made for a key package this device no longer has.
+      }
+    }
+    for (const w of welcomes) await this.call('DELETE', `/welcomes/${w.id}`).catch(() => undefined)
+  }
+
+  /** Applies the group's commits after the local cursor. Returns false if the group is gone. */
+  private async catchUp(): Promise<boolean> {
+    for (;;) {
+      const local = await this.loadGroup()
+      if (!local) return false
+      const page = await this.call<{ items: HandshakeItem[]; lastSeq: number }>(
+        'GET',
+        `/handshake?after=${local.cursor}`,
+      )
+      for (const item of page.items) {
+        if (item.seq <= local.cursor) continue
+        if (item.kind === 'reset') {
+          if (item.generation > local.generation) {
+            await this.dropGroup()
+            return false
+          }
+        } else if (item.generation === local.generation) {
+          if (item.senderMdid === this.mdid) {
+            // Our own commit: we applied it when the server accepted it, unless saving failed.
+            if (groupEpoch(local.group) <= item.epoch) return this.breakGroup()
+          } else {
+            try {
+              const result = await processIncoming(local.group, fromBase64Url(item.data))
+              if (result.kind !== 'commit') throw new Error('expected a commit')
+              local.group = result.group
+              if (result.removedSelf) {
+                await this.dropGroup()
+                return false
+              }
+            } catch {
+              return this.breakGroup()
+            }
+            if (item.handover) {
+              const before = local.group
+              local.group = await this.applyHandover(local.group, item.handover).catch(() => before)
+            }
+            this.host.epochChanged(this.spaceId)
+          }
+        }
+        local.cursor = item.seq
+        await this.saveGroup(local)
+      }
+      if (page.items.length < LIMITS.messagesPerPage) return true
+    }
+  }
+
+  private async breakGroup(): Promise<boolean> {
+    await this.registerDevice()
+    await this.call('POST', '/rejoin').catch(() => undefined)
+    return false
+  }
+
+  /** Whether a member really joined through an invite or the direct-message secret. */
+  private async trusted(m: SpaceMember): Promise<boolean> {
+    const item = this.item
+    const snap = this.snapshot!
+    if (m.memberId === item.memberId) return m.signingKey === item.memberKey.pub
+    if (!verifyMemberKeys(m.signingKey, this.spaceId, m.memberId, m.mailboxKey, m.keySig)) {
+      return false
+    }
+    const known = item.ledger[m.memberId]
+    if (known) return known === m.signingKey
+    if (!m.join) return false
+    if (snap.kind === 'dm') {
+      return (
+        !!item.proofKey &&
+        checkJoinProof(
+          fromBase64Url(item.proofKey),
+          this.spaceId,
+          m.memberId,
+          m.signingKey,
+          m.join.proof,
+        )
+      )
+    }
+    const invite = snap.invites.find((i) => i.codeHash === m.join!.invite)
+    if (!invite) return false
+    try {
+      const inviteKey = await openInviteKey(
+        item.keys,
+        this.spaceId,
+        invite.codeHash,
+        invite.sealedKey.data,
+      )
+      return checkJoinProof(
+        inviteProofKey(inviteKey),
+        this.spaceId,
+        m.memberId,
+        m.signingKey,
+        m.join.proof,
+      )
+    } catch {
+      return false
+    }
+  }
+
+  /** Adds and removes devices, and hands every remaining device the space keys. */
+  private async commitPending(): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const local = await this.loadGroup()
+      if (!local) return
+      const sync = await this.call<SyncResponse>('POST', '/sync')
+      if (sync.generation !== local.generation || sync.epoch !== groupEpoch(local.group)) {
+        if (!(await this.catchUp())) return
+        continue
+      }
+      const item = this.item
+      if (item.keys.length - 1 < sync.keyIndex) return
+      const snap = sync.adds.length > 0 ? await this.refresh() : this.snapshot!
+      const adds: AddRequest[] = []
+      const ledger: Record<string, string> = { ...item.ledger }
+      for (const add of sync.adds) {
+        const member = snap.members.find((m) => m.memberId === add.memberId && !m.left)
+        const device = member?.devices.find((d) => d.mdid === add.mdid && !d.removed)
+        if (!member || !device || !(await this.trusted(member))) continue
+        const memberKey = item.ledger[member.memberId] ?? member.signingKey
+        const certified = verifyDeviceCert(
+          memberKey,
+          this.spaceId,
+          member.memberId,
+          device.mdid,
+          device.signatureKey,
+          device.cert,
+        )
+        if (!certified) continue
+        adds.push({
+          memberId: add.memberId,
+          mdid: add.mdid,
+          keyPackage: add.keyPackage,
+          signatureKey: fromBase64Url(device.signatureKey),
+        })
+        ledger[member.memberId] = memberKey
+      }
+      const removes = sync.removes.map((r) => r.mdid)
+      const rotate = sync.rotationNeeded || removes.length > 0
+      if (adds.length === 0 && !rotate) return
+
+      let out
+      try {
+        out = await commitMembershipChanges(local.group, adds, removes, fromBase64Url)
+      } catch {
+        const valid: AddRequest[] = []
+        for (const add of adds) {
+          try {
+            await commitMembershipChanges(local.group, [add], [], fromBase64Url)
+            valid.push(add)
+          } catch {
+            // A key package that fails validation; the device stays pending.
+          }
+        }
+        if (valid.length === 0 && !rotate) return
+        out = await commitMembershipChanges(local.group, valid, removes, fromBase64Url)
+      }
+      const keys = item.keys.slice(0, sync.keyIndex + 1)
+      if (rotate) keys.push(createSpaceKey())
+      const handover = await encryptApplication(
+        out.accepted,
+        encodeJson(HandoverSchema.parse({ v: 2, t: 'handover', keys, ledger })),
+      )
+      try {
+        const res = await this.call<{ seq: number; epoch: number }>('POST', '/commit', {
+          generation: local.generation,
+          epoch: groupEpoch(local.group),
+          commit: toBase64Url(out.commit),
+          ...(out.welcome ? { welcome: toBase64Url(out.welcome) } : {}),
+          handover: toBase64Url(handover.data),
+          keyIndex: keys.length - 1,
+          added: out.added.map((a) => a.mdid),
+          removed: out.removed.map((r) => r.mdid),
+        })
+        await this.saveGroup({
+          generation: local.generation,
+          cursor: res.seq,
+          group: handover.group,
+        })
+        await this.host.keyring.addSpaceKeys(this.spaceId, keys, ledger)
+        this.host.epochChanged(this.spaceId)
+        return
+      } catch (err) {
+        if (!isApiError(err, 'stale_epoch')) throw err
+        if (!(await this.catchUp())) return
+      }
+    }
+  }
+
+  private async ensureProfile(): Promise<void> {
+    const snap = this.snapshot
+    const item = this.item
+    if (!snap || item.keys.length === 0) return
+    const me = snap.members.find((m) => m.memberId === item.memberId)
+    if (!me) return
+    const wanted = this.host.displayName()
+    const current = me.profile
+      ? await openProfile(item.keys, this.spaceId, item.memberId, me.profile).catch(() => null)
+      : null
+    if (current?.displayName === wanted) return
+    await this.setProfile(wanted)
+  }
+
+  async setProfile(displayName: string): Promise<void> {
+    const item = this.item
+    if (item.keys.length === 0) return
+    const profile = await sealProfile(item.keys, this.spaceId, item.memberId, {
+      v: 2,
+      displayName,
+    })
+    await this.call('PUT', '/profile', { profile })
+  }
+
+  // ---------- Messages ----------
+
+  private verifyAuthor(m: StoredMessage, verify: (key: string) => boolean): boolean {
+    const member = this.snapshot?.members.find((x) => x.memberId === m.memberId)
+    const device = member?.devices.find((d) => d.mdid === m.mdid)
+    if (!member || !device) return false
+    const memberKey = this.item.ledger[m.memberId] ?? member.signingKey
+    const certified = verifyDeviceCert(
+      memberKey,
+      this.spaceId,
+      m.memberId,
+      m.mdid,
+      device.signatureKey,
+      device.cert,
+    )
+    return certified && verify(device.signatureKey)
+  }
+
+  private async decrypt(channelId: string, m: StoredMessage): Promise<ChatMessage> {
+    const base: ChatMessage = {
+      seq: m.seq,
+      msgId: m.msgId,
+      memberId: m.memberId,
+      mdid: m.mdid,
+      ts: m.ts,
+      body: '',
+      rev: 0,
+      edited: m.editedTs !== null,
+    }
+    const keys = this.keys
+    const key = `${channelId}:${m.seq}`
+    if (m.keyIndex >= keys.length) {
+      this.pendingRaw.set(key, { channelId, message: m })
+      return { ...base, pending: true }
+    }
+    this.pendingRaw.delete(key)
+    try {
+      const opened = await decryptMessage(
+        keys,
+        {
+          spaceId: this.spaceId,
+          channelId,
+          keyIndex: m.keyIndex,
+          memberId: m.memberId,
+          mdid: m.mdid,
+          msgId: m.msgId,
+        },
+        m.data,
+      )
+      return {
+        ...base,
+        body: opened.content.body,
+        rev: opened.content.rev,
+        unverified: !this.verifyAuthor(m, opened.verify),
+      }
+    } catch {
+      return { ...base, undecryptable: true }
+    }
+  }
+
+  private put(channelId: string, message: ChatMessage): void {
+    store.set((s) => {
+      const list = (s.messages[channelId] ?? []).filter((x) => x.seq !== message.seq)
+      list.push(message)
+      return { messages: { ...s.messages, [channelId]: sortMessages(list) } }
+    })
+  }
+
+  private drop(channelId: string, seq: number): void {
+    this.pendingRaw.delete(`${channelId}:${seq}`)
+    store.set((s) => ({
+      messages: {
+        ...s.messages,
+        [channelId]: (s.messages[channelId] ?? []).filter((x) => x.seq !== seq),
+      },
+    }))
+  }
+
+  /** Loads the newest page of a channel, replacing what the app showed before. */
+  async loadLatest(channelId: string): Promise<void> {
+    const page = await this.call<MessagesPage>('GET', `/c/${channelId}/messages?limit=${PAGE_SIZE}`)
+    const list: ChatMessage[] = []
+    for (const m of page.messages) list.push(await this.decrypt(channelId, m))
+    store.set((s) => {
+      // Keep anything that arrived over the socket while the page was loading.
+      const newest = list.length ? list[list.length - 1]!.seq : 0
+      const live = (s.messages[channelId] ?? []).filter((x) => x.seq > newest)
+      return {
+        messages: { ...s.messages, [channelId]: sortMessages([...list, ...live]) },
+        more: { ...s.more, [channelId]: page.more },
+      }
+    })
+  }
+
+  async loadOlder(channelId: string): Promise<void> {
+    const first = store.get().messages[channelId]?.[0]
+    if (!first) return this.loadLatest(channelId)
+    const page = await this.call<MessagesPage>(
+      'GET',
+      `/c/${channelId}/messages?before=${first.seq}&limit=${PAGE_SIZE}`,
+    )
+    const older: ChatMessage[] = []
+    for (const m of page.messages) older.push(await this.decrypt(channelId, m))
+    store.set((s) => {
+      const current = s.messages[channelId] ?? []
+      const seen = new Set(current.map((x) => x.seq))
+      return {
+        messages: {
+          ...s.messages,
+          [channelId]: sortMessages([...older.filter((x) => !seen.has(x.seq)), ...current]),
+        },
+        more: { ...s.more, [channelId]: page.more },
+      }
+    })
+  }
+
+  /** Decrypts messages that arrived before their key did. */
+  async redecryptPending(): Promise<void> {
+    for (const { channelId, message } of [...this.pendingRaw.values()]) {
+      const opened = await this.decrypt(channelId, message)
+      if (!opened.pending) this.put(channelId, opened)
+    }
+  }
+
+  private signer = (message: Uint8Array) => signWithDevice(this.device, message)
+
+  private context(channelId: string, keyIndex: number, msgId: string) {
+    return {
+      spaceId: this.spaceId,
+      channelId,
+      keyIndex,
+      memberId: this.item.memberId,
+      mdid: this.mdid,
+      msgId,
+    }
+  }
+
+  async send(channelId: string, body: string): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const keys = this.keys
+      if (keys.length === 0) throw new NotReadyError()
+      const keyIndex = keys.length - 1
+      const msgId = randomId()
+      const data = await encryptMessage(
+        keys,
+        this.context(channelId, keyIndex, msgId),
+        { v: 2, t: 'text', body, rev: 0 },
+        this.signer,
+      )
+      try {
+        const stored = await this.call<StoredMessage>('POST', `/c/${channelId}/messages`, {
+          keyIndex,
+          msgId,
+          data,
+        })
+        this.put(channelId, {
+          seq: stored.seq,
+          msgId,
+          memberId: this.item.memberId,
+          mdid: this.mdid,
+          ts: stored.ts,
+          body,
+          rev: 0,
+          edited: false,
+        })
+        return
+      } catch (err) {
+        if (!isApiError(err, 'stale_epoch') && !isApiError(err, 'sync_required')) throw err
+        await this.sync()
+        if (this.status() !== 'ready' || this.snapshot?.mls.rotationNeeded) {
+          throw new NotReadyError()
+        }
+      }
+    }
+    throw new NotReadyError()
+  }
+
+  async edit(channelId: string, message: ChatMessage, body: string): Promise<void> {
+    const keys = this.keys
+    if (keys.length === 0) throw new NotReadyError()
+    const keyIndex = keys.length - 1
+    const rev = message.rev + 1
+    const data = await encryptMessage(
+      keys,
+      this.context(channelId, keyIndex, message.msgId),
+      { v: 2, t: 'text', body, rev },
+      this.signer,
+    )
+    await this.call('PUT', `/c/${channelId}/messages/${message.seq}`, { keyIndex, data })
+    this.put(channelId, { ...message, body, rev, edited: true, mdid: this.mdid })
+  }
+
+  async deleteMessage(channelId: string, message: ChatMessage): Promise<void> {
+    await this.call('DELETE', `/c/${channelId}/messages/${message.seq}`)
+    this.drop(channelId, message.seq)
+  }
+
+  // ---------- Realtime ----------
+
+  async onEvent(event: SpaceEvent): Promise<void> {
+    switch (event.type) {
+      case 'message': {
+        const message = await this.decrypt(event.channelId, event.message)
+        this.put(event.channelId, message)
+        const mine = event.message.memberId === this.item.memberId
+        if (!mine && this.host.activeChannel() !== event.channelId) {
+          store.set((s) => ({
+            unread: { ...s.unread, [event.channelId]: (s.unread[event.channelId] ?? 0) + 1 },
+          }))
+        }
+        break
+      }
+      case 'message_updated':
+        this.put(event.channelId, await this.decrypt(event.channelId, event.message))
+        break
+      case 'message_deleted':
+        this.drop(event.channelId, event.seq)
+        break
+      case 'space_changed':
+        await this.refresh()
+        break
+      case 'handshake':
+      case 'sync':
+      case 'welcome':
+        await this.sync()
+        break
+      case 'mailbox':
+        this.host.mailbox(this.spaceId)
+        break
+      case 'call':
+        store.set((s) => {
+          const calls = Object.fromEntries(
+            Object.entries(s.calls).filter(([k]) => k !== event.channelId),
+          )
+          if (event.participants.length > 0) calls[event.channelId] = event.participants
+          return { calls }
+        })
+        break
+      case 'space_removed':
+        this.host.removed(this.spaceId)
+        break
+      case 'hello':
+        break
+    }
+  }
+
+  // ---------- Calls ----------
+
+  async callKey(
+    channelId: string,
+    mdid: string,
+  ): Promise<{ key: Uint8Array; epoch: number } | null> {
+    const local = await this.loadGroup()
+    if (!local) return null
+    return {
+      key: await exportCallKey(local.group, channelId, mdid),
+      epoch: groupEpoch(local.group),
+    }
+  }
+
+  // ---------- Mailbox ----------
+
+  async readMailbox(): Promise<{ id: number; invite: DmInvite }[]> {
+    const { items } = await this.call<{ items: MailboxItem[] }>('GET', '/mailbox')
+    if (items.length === 0) return []
+    const snap = this.snapshot ?? (await this.refresh())
+    const item = this.item
+    const out: { id: number; invite: DmInvite }[] = []
+    for (const entry of items) {
+      try {
+        const opened = await openMailbox(
+          { spaceId: this.spaceId, to: item.memberId },
+          item.mailboxKey.priv,
+          entry.data,
+        )
+        const sender = snap.members.find((m) => m.memberId === opened.invite.from && !m.left)
+        const key = sender ? (item.ledger[sender.memberId] ?? sender.signingKey) : null
+        if (!key || !opened.verify(key)) throw new Error('unverified mailbox item')
+        out.push({ id: entry.id, invite: opened.invite })
+      } catch {
+        await this.call('DELETE', `/mailbox/${entry.id}`).catch(() => undefined)
+      }
+    }
+    return out
+  }
+
+  // ---------- Invites ----------
+
+  /** Creates an invite and returns the secret for the link fragment. */
+  async createInvite(
+    name: string,
+    ttlSeconds: number,
+  ): Promise<{ secret: string; expiresAt: number }> {
+    const keys = this.keys
+    if (keys.length === 0) throw new NotReadyError()
+    const secret = createInviteSecret()
+    const parts = inviteParts(secret)
+    const preview = await sealInvitePreview(parts.key, this.spaceId, { v: 2, name })
+    const sealedKey = await sealInviteKey(keys, this.spaceId, parts.codeHash, parts.key)
+    const res = await this.call<{ expiresAt: number }>('POST', '/invites', {
+      codeHash: parts.codeHash,
+      ttlSeconds,
+      preview,
+      sealedKey,
+    })
+    return { secret, expiresAt: res.expiresAt }
+  }
+
+  // ---------- Administration ----------
+
+  async rename(name: string): Promise<void> {
+    await this.call('PATCH', '', { name: await sealSpaceName(this.keys, this.spaceId, name) })
+    await this.refresh()
+  }
+
+  async createChannel(kind: 'text' | 'voice', name: string): Promise<string> {
+    const id = randomId()
+    await this.call('POST', '/channels', {
+      id,
+      kind,
+      name: await sealChannelName(this.keys, this.spaceId, id, name),
+    })
+    await this.refresh()
+    return id
+  }
+
+  async renameChannel(channelId: string, name: string): Promise<void> {
+    await this.call('PATCH', `/channels/${channelId}`, {
+      name: await sealChannelName(this.keys, this.spaceId, channelId, name),
+    })
+    await this.refresh()
+  }
+
+  async deleteChannel(channelId: string): Promise<void> {
+    await this.call('DELETE', `/channels/${channelId}`)
+    await this.refresh()
+  }
+
+  async setRole(memberId: string, role: Exclude<Role, 'owner'>): Promise<void> {
+    await this.call('PATCH', `/members/${memberId}`, { role })
+    await this.refresh()
+  }
+
+  async kick(memberId: string): Promise<void> {
+    await this.call('DELETE', `/members/${memberId}`)
+    await this.refresh()
+    void this.sync()
+  }
+
+  async resetGroup(ciphersuite: CiphersuiteName): Promise<void> {
+    await this.call('POST', '/reset', { ciphersuite })
+    await this.sync()
+  }
+
+  /** Removes another device of this account from the space, by its pseudonym here. */
+  async removeAccountDevice(deviceId: string): Promise<void> {
+    const mdid = deriveMdid(this.host.seed(), this.spaceId, deviceId)
+    await this.call('DELETE', `/devices/${mdid}`).catch((err: unknown) => {
+      if (!isApiError(err, 'not_found')) throw err
+    })
+  }
+
+  /** Replaces the member secret, so a removed device can no longer sign in to the space. */
+  async rotateSecret(): Promise<void> {
+    const secret = randomKey()
+    await this.host.keyring.updateSpace(this.spaceId, (cur) =>
+      cur ? { ...cur, secrets: [secret, cur.secrets[0]!] } : null,
+    )
+    await this.call('PUT', '/secret', { secretHash: hashSecret(secret) })
+    this.token = null
+    await this.host.keyring.updateSpace(this.spaceId, (cur) =>
+      cur ? { ...cur, secrets: [secret] } : null,
+    )
+  }
+}

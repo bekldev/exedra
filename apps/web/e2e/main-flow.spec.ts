@@ -12,6 +12,7 @@ async function withPasskeys(context: BrowserContext): Promise<Page> {
       hasResidentKey: true,
       hasUserVerification: true,
       isUserVerified: true,
+      hasPrf: true,
       automaticPresenceSimulation: true,
     },
   })
@@ -34,15 +35,14 @@ async function register(page: Page, name: string): Promise<void> {
   await expect(page.getByRole('heading', { name: 'Deine Server und Gespräche' })).toBeVisible()
 }
 
-test('two people create a server and write to each other with end-to-end encryption', async ({
+test('two people share a server, its history and a direct message without the server reading along', async ({
   browser,
 }) => {
   const aliceContext = await browser.newContext()
   const bobContext = await browser.newContext()
   const alice = await withPasskeys(aliceContext)
   const bob = await withPasskeys(bobContext)
-  const aliceBodies = recordApiBodies(alice)
-  const bobBodies = recordApiBodies(bob)
+  const bodies = [...recordApiBodies(alice), ...recordApiBodies(bob)]
 
   await register(alice, 'Alice Adler')
   await register(bob, 'Bob Berg')
@@ -55,6 +55,14 @@ test('two people create a server and write to each other with end-to-end encrypt
     .click()
   await expect(alice.getByRole('heading', { name: '# allgemeines' })).toBeVisible()
 
+  // Written before Bob joins: new members still see it.
+  const earlyText = 'Willkommen im vertraulichen Lesekreis.'
+  const aliceComposer = alice.getByRole('textbox', { name: 'Nachricht an #allgemeines' })
+  await expect(aliceComposer).toBeEnabled()
+  await aliceComposer.fill(earlyText)
+  await aliceComposer.press('Enter')
+  await expect(alice.getByText(earlyText)).toBeVisible()
+
   await alice.getByRole('button', { name: 'Einladen' }).click()
   const linkField = alice.getByRole('textbox', { name: 'Einladungslink' })
   await expect(linkField).toHaveValue(/#\/invite\//)
@@ -64,15 +72,14 @@ test('two people create a server and write to each other with end-to-end encrypt
   await bob.goto(invite)
   await expect(bob.getByRole('heading', { name: 'Lesekreis' })).toBeVisible()
   await bob.getByRole('button', { name: 'Server beitreten' }).click()
-  await expect(bob.getByRole('heading', { name: '# allgemeines' })).toBeVisible()
+  await expect(bob.getByRole('heading', { name: '# allgemeines' })).toBeVisible({
+    timeout: 60_000,
+  })
+  await expect(bob.getByText(earlyText)).toBeVisible({ timeout: 60_000 })
 
   const aliceText = 'Guten Morgen, das ist eine vertrauliche Nachricht.'
-  const aliceComposer = alice.getByRole('textbox', { name: 'Nachricht an #allgemeines' })
-  await expect(aliceComposer).toBeEnabled()
   await aliceComposer.fill(aliceText)
   await aliceComposer.press('Enter')
-  await expect(alice.getByText(aliceText)).toBeVisible()
-
   await expect(bob.getByText(aliceText)).toBeVisible({ timeout: 60_000 })
 
   const bobText = 'Danke, Nachricht ist angekommen.'
@@ -82,13 +89,108 @@ test('two people create a server and write to each other with end-to-end encrypt
   await bobComposer.press('Enter')
   await expect(alice.getByText(bobText)).toBeVisible({ timeout: 60_000 })
 
-  for (const body of [...aliceBodies, ...bobBodies]) {
-    expect(body).not.toContain('vertrauliche')
-    expect(body).not.toContain('angekommen')
+  // A direct message travels through the encrypted mailbox of the shared server.
+  const members = bob.getByRole('complementary', { name: 'Mitglieder' })
+  await members.getByRole('button', { name: /Alice Adler/ }).click()
+  await members.getByRole('button', { name: 'Nachricht senden' }).click()
+  await expect(bob.getByRole('heading', { name: 'Alice Adler', level: 1 })).toBeVisible({
+    timeout: 60_000,
+  })
+  await alice.goto('/#/')
+  await alice
+    .getByRole('link', { name: /Bob Berg/ })
+    .first()
+    .click({ timeout: 60_000 })
+  const dmText = 'Unter vier Augen: vertraulich.'
+  const aliceDm = alice.getByRole('textbox', { name: 'Nachricht an Bob Berg' })
+  await expect(aliceDm).toBeEnabled({ timeout: 60_000 })
+  await aliceDm.fill(dmText)
+  await aliceDm.press('Enter')
+  await expect(bob.getByText(dmText)).toBeVisible({ timeout: 60_000 })
+
+  for (const body of bodies) {
+    for (const secret of [
+      'vertraulich',
+      'angekommen',
+      'Lesekreis',
+      'allgemeines',
+      'Alice',
+      'Bob',
+    ]) {
+      expect(body).not.toContain(secret)
+    }
   }
 
   await aliceContext.close()
   await bobContext.close()
+})
+
+test('a newly linked device and a fresh sign-in both see the whole history', async ({
+  browser,
+}) => {
+  const firstContext = await browser.newContext()
+  const first = await withPasskeys(firstContext)
+  await register(first, 'Dora Dorn')
+  await first.getByRole('button', { name: 'Neuen Server gründen' }).first().click()
+  await first.getByLabel('Name des Servers').fill('Archiv')
+  await first
+    .getByRole('dialog')
+    .getByRole('button', { name: 'Server gründen', exact: true })
+    .click()
+  const composer = first.getByRole('textbox', { name: 'Nachricht an #allgemeines' })
+  await expect(composer).toBeEnabled()
+  await composer.fill('Eine Nachricht von früher.')
+  await composer.press('Enter')
+  await expect(first.getByText('Eine Nachricht von früher.')).toBeVisible()
+
+  await first.goto('/#/settings')
+  await first.getByRole('button', { name: 'Gerät per QR verknüpfen' }).click()
+  await first.getByText('Stattdessen Link anzeigen').click()
+  const linkField = first.getByRole('dialog').getByRole('textbox')
+  await expect(linkField).toHaveValue(/#\/link\//)
+  const link = await linkField.inputValue()
+
+  const secondContext = await browser.newContext()
+  const second = await withPasskeys(secondContext)
+  await second.goto(link)
+  await second.getByRole('button', { name: 'Ja, dieses Gerät verknüpfen' }).click()
+  await expect(second.getByRole('heading', { name: 'Deine Server und Gespräche' })).toBeVisible()
+  await second
+    .getByRole('link', { name: /Archiv/ })
+    .first()
+    .click()
+  await expect(second.getByText('Eine Nachricht von früher.')).toBeVisible({ timeout: 60_000 })
+
+  // The new device writes right away, and the first one reads it.
+  const secondComposer = second.getByRole('textbox', { name: 'Nachricht an #allgemeines' })
+  await expect(secondComposer).toBeEnabled({ timeout: 60_000 })
+  await secondComposer.fill('Vom neuen Gerät.')
+  await secondComposer.press('Enter')
+  await first.goto('/#/')
+  await first
+    .getByRole('link', { name: /Archiv/ })
+    .first()
+    .click()
+  await expect(first.getByText('Vom neuen Gerät.')).toBeVisible({ timeout: 60_000 })
+
+  // Signing out wipes the local data; the passkey brings the account key and history back.
+  await first.goto('/#/settings')
+  await first.getByRole('button', { name: 'Abmelden' }).click()
+  await first.getByRole('button', { name: 'Mit Passkey anmelden' }).click()
+  await first
+    .getByRole('link', { name: /Archiv/ })
+    .first()
+    .click()
+  await expect(first.getByText('Eine Nachricht von früher.')).toBeVisible({ timeout: 60_000 })
+  await expect(first.getByText('Vom neuen Gerät.')).toBeVisible()
+  const again = first.getByRole('textbox', { name: 'Nachricht an #allgemeines' })
+  await expect(again).toBeEnabled({ timeout: 60_000 })
+  await again.fill('Wieder angemeldet.')
+  await again.press('Enter')
+  await expect(second.getByText('Wieder angemeldet.')).toBeVisible({ timeout: 60_000 })
+
+  await firstContext.close()
+  await secondContext.close()
 })
 
 test('opening a voice channel shows the call screen', async ({ browser }) => {

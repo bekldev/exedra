@@ -1,37 +1,58 @@
-import { API_PREFIX, type ServerEvent } from '@exedra/protocol'
+import { ACCOUNT_PREFIX, API_PREFIX, type AccountEvent, type SpaceEvent } from '@exedra/protocol'
 
 const MAX_BACKOFF = 30_000
+/** Close codes after which reconnecting is pointless: revoked, removed, space deleted. */
+const FINAL_CODES = new Set([4001, 4003, 4004])
 
-class ReconnectingSocket {
+class ReconnectingSocket<E> {
   private ws: WebSocket | null = null
   private attempts = 0
   private closed = false
   private timer: ReturnType<typeof setTimeout> | null = null
 
-  private readonly path: string
-  private readonly onEvent: (e: ServerEvent) => void
-  private readonly onState: (open: boolean) => void
+  private readonly url: () => Promise<string | null>
+  private readonly onEvent: (e: E) => void
+  private readonly onState: (open: boolean, final: boolean) => void
 
-  constructor(path: string, onEvent: (e: ServerEvent) => void, onState: (open: boolean) => void) {
-    this.path = path
+  constructor(
+    url: () => Promise<string | null>,
+    onEvent: (e: E) => void,
+    onState: (open: boolean, final: boolean) => void,
+  ) {
+    this.url = url
     this.onEvent = onEvent
     this.onState = onState
-    this.open()
+    void this.open()
   }
 
-  private open(): void {
+  private retry(): void {
     if (this.closed) return
-    const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${API_PREFIX}${this.path}`
-    const ws = new WebSocket(url)
+    const delay = Math.min(MAX_BACKOFF, 1000 * 2 ** this.attempts++) * (0.5 + Math.random() / 2)
+    this.timer = setTimeout(() => void this.open(), delay)
+  }
+
+  private async open(): Promise<void> {
+    if (this.closed) return
+    let path: string | null
+    try {
+      path = await this.url()
+    } catch {
+      this.retry()
+      return
+    }
+    if (this.closed || path === null) return
+    const ws = new WebSocket(
+      `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`,
+    )
     this.ws = ws
     ws.onopen = () => {
       this.attempts = 0
-      this.onState(true)
+      this.onState(true, false)
     }
     ws.onmessage = (msg) => {
       try {
-        const event = JSON.parse(String(msg.data)) as ServerEvent
-        if (event && event.v === 1) this.onEvent(event)
+        const event = JSON.parse(String(msg.data)) as { v?: number }
+        if (event && event.v === 2) this.onEvent(event as E)
       } catch {
         // Ignore malformed frames.
       }
@@ -39,10 +60,9 @@ class ReconnectingSocket {
     ws.onclose = (ev) => {
       this.ws = null
       if (this.closed) return
-      this.onState(false)
-      if (ev.code === 4003 || ev.code === 4004) return
-      const delay = Math.min(MAX_BACKOFF, 1000 * 2 ** this.attempts++) * (0.5 + Math.random() / 2)
-      this.timer = setTimeout(() => this.open(), delay)
+      const final = FINAL_CODES.has(ev.code)
+      this.onState(false, final)
+      if (!final) this.retry()
     }
   }
 
@@ -53,49 +73,69 @@ class ReconnectingSocket {
   }
 }
 
-/** One socket for personal events plus one per server the person belongs to. */
+export interface SpaceSocketSource {
+  /** A fresh member token, or null if this device can no longer sign in to the space. */
+  token(spaceId: string): Promise<string | null>
+  onEvent(spaceId: string, event: SpaceEvent): void
+  onClosed(spaceId: string): void
+}
+
+/**
+ * One socket for account events and one per space. Space sockets authenticate with a member
+ * token, never with the account cookie, so the server cannot link them to the account.
+ */
 export class SocketManager {
-  private readonly user: ReconnectingSocket
-  private readonly guilds = new Map<string, ReconnectingSocket>()
-  private readonly states = new Map<string, boolean>()
+  private readonly account: ReconnectingSocket<AccountEvent>
+  private readonly spaces = new Map<string, ReconnectingSocket<SpaceEvent>>()
+  private accountOpen = false
 
-  private readonly onEvent: (e: ServerEvent) => void
-  private readonly onOnline: (online: boolean) => void
+  private readonly source: SpaceSocketSource
 
-  constructor(onEvent: (e: ServerEvent) => void, onOnline: (online: boolean) => void) {
-    this.onEvent = onEvent
-    this.onOnline = onOnline
-    this.user = new ReconnectingSocket('/ws/user', onEvent, (open) => this.track('user', open))
+  constructor(
+    onAccountEvent: (e: AccountEvent) => void,
+    onOnline: (online: boolean) => void,
+    source: SpaceSocketSource,
+  ) {
+    this.source = source
+    this.account = new ReconnectingSocket<AccountEvent>(
+      async () => `${ACCOUNT_PREFIX}/ws`,
+      onAccountEvent,
+      (open) => {
+        if (open !== this.accountOpen) onOnline(open)
+        this.accountOpen = open
+      },
+    )
   }
 
-  private track(key: string, open: boolean): void {
-    const wasOnline = this.states.get('user') === true
-    this.states.set(key, open)
-    const online = this.states.get('user') === true
-    if (key === 'user' && online !== wasOnline) this.onOnline(online)
-  }
-
-  setGuilds(ids: string[]): void {
+  setSpaces(ids: string[]): void {
     const wanted = new Set(ids)
-    for (const [id, socket] of this.guilds) {
+    for (const [id, socket] of this.spaces) {
       if (!wanted.has(id)) {
         socket.close()
-        this.guilds.delete(id)
+        this.spaces.delete(id)
       }
     }
     for (const id of wanted) {
-      if (!this.guilds.has(id)) {
-        this.guilds.set(
-          id,
-          new ReconnectingSocket(`/ws/guild/${id}`, this.onEvent, (open) => this.track(id, open)),
-        )
-      }
+      if (this.spaces.has(id)) continue
+      this.spaces.set(
+        id,
+        new ReconnectingSocket<SpaceEvent>(
+          async () => {
+            const token = await this.source.token(id)
+            return token ? `${API_PREFIX}/s/${id}/ws?token=${encodeURIComponent(token)}` : null
+          },
+          (e) => this.source.onEvent(id, e),
+          (_open, final) => {
+            if (final) this.source.onClosed(id)
+          },
+        ),
+      )
     }
   }
 
   close(): void {
-    this.user.close()
-    for (const s of this.guilds.values()) s.close()
-    this.guilds.clear()
+    this.account.close()
+    for (const s of this.spaces.values()) s.close()
+    this.spaces.clear()
   }
 }

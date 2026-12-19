@@ -1,8 +1,9 @@
 import { useCallback } from 'react'
 import { t } from '../i18n/index.ts'
 import type { Engine } from './engine.ts'
+import { NotReadyError } from './space.ts'
 import { currentEngine } from './session.ts'
-import { useApp } from './store.ts'
+import { type MemberView, type SpaceView, useApp } from './store.ts'
 
 export function useEngine(): Engine {
   const engine = currentEngine()
@@ -10,31 +11,80 @@ export function useEngine(): Engine {
   return engine
 }
 
-/** Resolves a user id to a display name from everything the client currently knows. */
-export function useNames(): (userId: string) => string {
-  const me = useApp((s) => s.me)
-  const guilds = useApp((s) => s.guilds)
+/**
+ * Resolves a member id to a display name. Member ids are random per space, so one lookup across
+ * all spaces is enough; the account's own pseudonyms resolve to its own name.
+ */
+export function useNames(): (memberId: string) => string {
+  const account = useApp((s) => s.account)
+  const spaces = useApp((s) => s.spaces)
   return useCallback(
-    (userId: string) => {
-      if (me?.userId === userId) return me.displayName
-      for (const g of Object.values(guilds)) {
-        const m = g.members.find((x) => x.userId === userId)
-        if (m) return m.displayName
+    (memberId: string) => {
+      for (const space of Object.values(spaces)) {
+        if (space.myMemberId === memberId) return account?.displayName ?? t('common.unknownPerson')
+        const m = space.members.find((x) => x.memberId === memberId)
+        if (m?.name) return m.name
       }
-      const dm = me?.dms.find((d) => d.peerId === userId)
-      if (dm) return dm.peerName
       return t('common.unknownPerson')
     },
-    [me, guilds],
+    [account, spaces],
+  )
+}
+
+/** The name of a direct message: the other person's profile, or their name in the guild. */
+export function useDmName(): (spaceId: string) => string {
+  const names = useNames()
+  const spaces = useApp((s) => s.spaces)
+  return useCallback(
+    (spaceId: string) => {
+      const space = spaces[spaceId]
+      if (!space) return t('common.unknownPerson')
+      const other = space.members.find((m) => m.memberId !== space.myMemberId)
+      if (other?.name) return other.name
+      if (space.peer) return names(space.peer.memberId)
+      return t('common.unknownPerson')
+    },
+    [names, spaces],
   )
 }
 
 export function errorKey(
   err: unknown,
-): 'error.network' | 'error.forbidden' | 'error.generic' | 'error.rateLimited' {
+):
+  | 'error.network'
+  | 'error.forbidden'
+  | 'error.generic'
+  | 'error.rateLimited'
+  | 'error.notReady'
+  | 'error.limitReached' {
+  if (err instanceof NotReadyError) return 'error.notReady'
   const code = (err as { code?: string } | null)?.code
   if (code === 'network') return 'error.network'
   if (code === 'forbidden') return 'error.forbidden'
   if (code === 'rate_limited') return 'error.rateLimited'
+  if (code === 'limit_reached') return 'error.limitReached'
+  if (code === 'sync_required' || code === 'stale_epoch') return 'error.notReady'
   return 'error.generic'
+}
+
+/**
+ * Whether the person confirmed this member's safety code and it still matches. A changed member
+ * key no longer counts as verified.
+ */
+export function useVerified(): (spaceId: string, memberId: string) => boolean {
+  const verified = useApp((s) => s.verified)
+  const safety = useApp((s) => s.safety)
+  return useCallback(
+    (spaceId: string, memberId: string) => {
+      const key = `${spaceId}:${memberId}`
+      const entry = verified[key]
+      return !!entry && !!safety[key] && entry.fingerprint === safety[key]
+    },
+    [verified, safety],
+  )
+}
+
+/** The other member of a direct message, if they joined already. */
+export function dmPeer(space: SpaceView): MemberView | null {
+  return space.members.find((m) => m.memberId !== space.myMemberId) ?? null
 }

@@ -2,6 +2,7 @@ import { Menu } from 'lucide-react'
 import { Avatar } from '../components/Avatar.tsx'
 import { t } from '../i18n/index.ts'
 import { initials } from '../lib/device.ts'
+import { dmPeer, useDmName, useVerified } from '../lib/hooks.ts'
 import { useApp } from '../lib/store.ts'
 
 const ROLE_LABEL = { owner: 'role.owner', admin: 'role.admin', member: 'role.member' } as const
@@ -15,10 +16,16 @@ export function Home({
   onCreate: () => void
   onJoin: () => void
 }) {
-  const me = useApp((s) => s.me)!
-  const guilds = useApp((s) => s.guilds)
+  const spaces = useApp((s) => s.spaces)
   const unread = useApp((s) => s.unread)
-  const verified = useApp((s) => s.verified)
+  const dmName = useDmName()
+  const isVerified = useVerified()
+  const all = Object.values(spaces).sort((a, b) => a.joinedAt - b.joinedAt)
+  const guilds = all.filter((s) => s.kind === 'guild')
+  const dms = all.filter((s) => s.kind === 'dm')
+  const unreadIn = (channels: { id: string }[]) =>
+    channels.reduce((n, c) => n + (unread[c.id] ?? 0), 0)
+
   return (
     <>
       <header className="main-header">
@@ -46,28 +53,28 @@ export function Home({
         <div className="page-inner">
           <section className="stack" aria-labelledby="home-servers">
             <h2 id="home-servers" className="title-lg">
-              {t('home.servers', { count: me.guilds.length })}
+              {t('home.servers', { count: guilds.length })}
             </h2>
-            {me.guilds.length === 0 ? (
+            {guilds.length === 0 ? (
               <p className="muted">{t('home.noServers')}</p>
             ) : (
               <ul className="card-list">
-                {me.guilds.map((g) => {
-                  const snap = guilds[g.id]
-                  const count = snap?.channels.reduce((n, c) => n + (unread[c.id] ?? 0), 0) ?? 0
+                {guilds.map((g) => {
+                  const count = unreadIn(g.channels)
+                  const name = g.name ?? t('space.waitingName')
                   return (
-                    <li key={g.id}>
-                      <a className="card-row" href={`#/g/${g.id}`}>
+                    <li key={g.spaceId}>
+                      <a className="card-row" href={`#/g/${g.spaceId}`}>
                         <span className="server-mark" aria-hidden="true">
-                          {initials(g.name)}
+                          {initials(name)}
                         </span>
                         <span className="grow">
-                          <span className="title-md">{g.name}</span>
+                          <span className="title-md">{name}</span>
                           <span className="body-sm muted">
-                            {t(ROLE_LABEL[g.role])}
-                            {snap
-                              ? ` · ${t('home.memberCount', { count: snap.members.length })}`
-                              : ''}
+                            {t(ROLE_LABEL[g.myRole])}
+                            {` · ${t('home.memberCount', {
+                              count: g.members.filter((m) => !m.left).length,
+                            })}`}
                           </span>
                         </span>
                         {count > 0 ? (
@@ -84,24 +91,27 @@ export function Home({
             <h2 id="home-dms" className="title-lg">
               {t('nav.directMessages')}
             </h2>
-            {me.dms.length === 0 ? (
+            {dms.length === 0 ? (
               <p className="muted">{t('dm.none')}</p>
             ) : (
               <ul className="card-list">
-                {me.dms.map((d) => (
-                  <li key={d.channelId}>
-                    <a className="card-row" href={`#/dm/${d.channelId}`}>
-                      <Avatar name={d.peerName} />
-                      <span className="grow title-md">{d.peerName}</span>
-                      {verified[d.peerId] ? (
-                        <span className="badge badge-verified">{t('safety.verified')}</span>
-                      ) : null}
-                      {(unread[d.channelId] ?? 0) > 0 ? (
-                        <span className="badge badge-count">{unread[d.channelId]}</span>
-                      ) : null}
-                    </a>
-                  </li>
-                ))}
+                {dms.map((d) => {
+                  const peer = dmPeer(d)
+                  const count = unreadIn(d.channels)
+                  return (
+                    <li key={d.spaceId}>
+                      <a className="card-row" href={`#/dm/${d.spaceId}`}>
+                        <Avatar name={dmName(d.spaceId)} />
+                        <span className="grow title-md">{dmName(d.spaceId)}</span>
+                        {peer && isVerified(d.spaceId, peer.memberId) ? (
+                          <span className="badge badge-verified">{t('safety.verified')}</span>
+                        ) : null}
+                        {!peer ? <span className="badge">{t('dm.pending')}</span> : null}
+                        {count > 0 ? <span className="badge badge-count">{count}</span> : null}
+                      </a>
+                    </li>
+                  )
+                })}
               </ul>
             )}
           </section>
