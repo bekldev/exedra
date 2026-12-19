@@ -67,6 +67,8 @@ export interface AccountView {
   devices: DeviceView[]
   /** The passkey of this session can unlock the account key on any device. */
   passkeyUnlock: boolean
+  /** The account has a recovery code that unlocks the account key after signing in. */
+  recoveryCode: boolean
 }
 
 export type Route =

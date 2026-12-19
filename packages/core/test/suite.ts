@@ -334,6 +334,7 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
         'accountId',
         'deviceId',
         'devices',
+        'recoveryKey',
         'wrappedKey',
       ])
 
@@ -353,6 +354,28 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       await alice.api('PUT', '/account/device-label', { label: opaque('phone') })
       const devices = (await alice.api<AccountResponse>('GET', '/account')).devices
       expect(devices.map((d) => d.label)).toEqual([opaque('sealed label'), opaque('phone')])
+    })
+
+    it('keeps the sealed recovery key for signed-in sessions only', async () => {
+      const h = await setup()
+      const alice = await new Client(h).register()
+      const stored = async () => (await alice.api<AccountResponse>('GET', '/account')).recoveryKey
+      const path = '/account/recovery-key'
+      expect(await stored()).toBeNull()
+      await expectFailure(new Client(h).api('PUT', path, { data: opaque('x') }), 'unauthorized')
+      await expectFailure(alice.api('PUT', path, { data: '' }), 'bad_request')
+
+      await alice.api('PUT', path, { data: opaque('first') })
+      await alice.api('PUT', path, { data: opaque('second') })
+      expect(await stored()).toBe(opaque('second'))
+
+      // Signing in alone does not return it, and every device of the account can fetch it.
+      const fresh = await alice.login(false)
+      expect(fresh).not.toHaveProperty('recoveryKey')
+      expect(await stored()).toBe(opaque('second'))
+
+      await alice.api('DELETE', path)
+      expect(await stored()).toBeNull()
     })
 
     it('rejects cross-site requests, invalid input and cookies outside the account path', async () => {

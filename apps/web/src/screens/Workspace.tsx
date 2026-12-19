@@ -409,6 +409,11 @@ export function Workspace() {
         {notice ? (
           <div className="banner" role="status">
             <span>{t(notice as MessageKey)}</span>
+            {notice === 'notice.noPrf' ? (
+              <a className="btn btn-secondary btn-small" href="#/settings">
+                {t('recovery.create')}
+              </a>
+            ) : null}
             <button
               type="button"
               className="btn btn-ghost btn-small"

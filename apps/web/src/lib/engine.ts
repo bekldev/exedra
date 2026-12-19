@@ -26,6 +26,7 @@ import {
   randomKey,
   sealChannelName,
   sealLinkTransfer,
+  sealRecovery,
   sealMailbox,
   sealProfile,
   sealSpaceName,
@@ -161,6 +162,7 @@ export class Engine implements SpaceHost {
         displayName: this.displayName(),
         devices,
         passkeyUnlock: acc.wrappedKey !== null,
+        recoveryCode: acc.recoveryKey !== null,
       },
     })
   }
@@ -203,6 +205,19 @@ export class Engine implements SpaceHost {
       secret,
     })
     return { url, code: linkControlCode(secret), expiresAt: res.expiresAt }
+  }
+
+  /** Makes this recovery code the only valid one. The server receives only the sealed key. */
+  async setRecoveryCode(code: string): Promise<void> {
+    const data = await sealRecovery(code, this.accountId, this.accountKey)
+    await api.put('/recovery-key', { data })
+    store.set((s) => (s.notice === 'notice.noPrf' ? { notice: null } : {}))
+    await this.refreshAccount()
+  }
+
+  async removeRecoveryCode(): Promise<void> {
+    await api.del('/recovery-key')
+    await this.refreshAccount()
   }
 
   async deleteAccount(): Promise<void> {

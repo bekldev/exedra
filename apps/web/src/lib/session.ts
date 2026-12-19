@@ -12,6 +12,7 @@ import {
   createAccountKey,
   linkProof,
   openLinkTransfer,
+  openRecovery,
   randomKey,
   unwrapAccountKey,
   wrapAccountKey,
@@ -280,7 +281,20 @@ export async function unlockWithLink(target: LinkTarget): Promise<void> {
   const res = await api.post<{ transfer: string }>(`/links/${target.linkId}/claim`, {
     proof: linkProof(target.secret),
   })
-  const accountKey = await openLinkTransfer(target.secret, target.accountId, res.transfer)
+  await finishUnlock(account, await openLinkTransfer(target.secret, target.accountId, res.transfer))
+}
+
+/** A signed-in device without the account key opens it with the recovery code. */
+export async function unlockWithRecoveryCode(code: string): Promise<void> {
+  const account = await api.get<AccountResponse>('')
+  if (!account.recoveryKey) throw new Error('no_recovery_code')
+  const accountKey = await openRecovery(code, account.accountId, account.recoveryKey).catch(() => {
+    throw new Error('wrong_recovery_code')
+  })
+  await finishUnlock(account, accountKey)
+}
+
+async function finishUnlock(account: AccountResponse, accountKey: Uint8Array): Promise<void> {
   await adoptLocal(account.accountId, account.deviceId, accountKey)
   const own = account.devices.find((d) => d.id === account.deviceId)
   if (own && !own.label) {

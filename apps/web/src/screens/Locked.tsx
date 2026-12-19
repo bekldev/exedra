@@ -1,20 +1,21 @@
 import { type FormEvent, useState } from 'react'
-import { parseLinkUrl } from '@exedra/crypto'
+import { isRecoveryCode, parseLinkUrl } from '@exedra/crypto'
 import { type MessageKey, t } from '../i18n/index.ts'
 import { isApiError } from '../lib/api.ts'
-import { login, logout, unlockWithLink } from '../lib/session.ts'
+import { login, logout, unlockWithLink, unlockWithRecoveryCode } from '../lib/session.ts'
 import { useApp } from '../lib/store.ts'
 import { OnboardingFrame } from './Welcome.tsx'
 
 /**
  * Signed in, but this device does not hold the account key: the passkey could not derive it, or
- * this browser never had it. Another device can hand it over with a link.
+ * this browser never had it. A recovery code opens it, or another device hands it over with a link.
  */
 export function Locked() {
   const route = useApp((s) => s.route)
   const [linkText, setLinkText] = useState(
     route.name === 'link' ? `#/link/${route.accountId}/${route.linkId}/${route.secret}` : '',
   )
+  const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<MessageKey | null>(null)
 
@@ -30,6 +31,10 @@ export function Locked() {
         setError('link.expired')
       } else if (err instanceof Error && err.message === 'other_account') {
         setError('locked.otherAccount')
+      } else if (err instanceof Error && err.message === 'no_recovery_code') {
+        setError('locked.noCode')
+      } else if (err instanceof Error && err.message === 'wrong_recovery_code') {
+        setError('locked.wrongCode')
       } else {
         setError('auth.failed')
       }
@@ -48,6 +53,15 @@ export function Locked() {
     void run(() => unlockWithLink(target))
   }
 
+  const onCode = (e: FormEvent) => {
+    e.preventDefault()
+    if (!isRecoveryCode(code)) {
+      setError('locked.wrongCode')
+      return
+    }
+    void run(() => unlockWithRecoveryCode(code))
+  }
+
   return (
     <OnboardingFrame>
       <div className="onboarding-card">
@@ -63,6 +77,28 @@ export function Locked() {
         >
           {busy ? t('auth.waiting') : t('locked.passkey')}
         </button>
+        <div className="divider-text">{t('locked.orLink')}</div>
+        <form className="stack" onSubmit={onCode}>
+          <div className="field">
+            <label htmlFor="unlock-code">{t('recovery.code')}</label>
+            <input
+              id="unlock-code"
+              className="input mono"
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck={false}
+            />
+          </div>
+          <button
+            type="submit"
+            className="btn btn-secondary btn-block"
+            disabled={busy || !code.trim()}
+          >
+            {t('locked.unlockCode')}
+          </button>
+        </form>
         <div className="divider-text">{t('locked.orLink')}</div>
         <form className="stack" onSubmit={onLink}>
           <p className="body-sm muted">{t('locked.linkHint')}</p>

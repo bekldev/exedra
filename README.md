@@ -6,7 +6,7 @@ Exedra is a chat platform similar to Discord in which the operator cannot read a
 
 - **Content** (messages, server and channel names, display names, device labels, calls) is encrypted on the device. The server never holds a key that opens it.
 - **History** stays on the server for good. Every device of an account and every new member of a server can read it. A server rotates to a new key when someone is removed, so removed members cannot read anything written after that.
-- **Accounts** are protected by a passkey. An account key, unwrapped with the passkey's PRF extension or handed over by a one-time link from another device, opens an encrypted keyring on the server with all memberships.
+- **Accounts** are protected by a passkey. An account key, unwrapped with the passkey's PRF extension or handed over by a one-time link from another device, opens an encrypted keyring on the server with all memberships. For passkeys without PRF support, a recovery code can unlock the account key after signing in. The server stores only the sealed key, never the code.
 - **Pseudonyms**: inside each server or direct message, members and devices have their own random ids. The stored data does not show which account belongs to which server.
 - **What the operator can still see**: IP addresses, when requests happen and how large they are. Someone watching live traffic can therefore guess who is active where. Exedra does not hide this.
 
