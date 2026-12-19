@@ -213,6 +213,8 @@ export const ProfileRequest = z.object({ profile: SealedProfile })
 export const RotateSecretRequest = z.object({ secretHash: Secret })
 export const KeyPackageUpload = z.object({
   keyPackages: z.array(KeyPackageItem).min(1).max(LIMITS.keyPackagesPerUpload),
+  /** Drops this device's earlier packages, for a device that lost its local group state. */
+  replace: z.boolean().optional(),
 })
 export const MailboxPostRequest = z.object({ to: Id, data: Bytes(LIMITS.mailboxBytes).min(1) })
 export const CreateChannelRequest = NewChannel.extend({ name: SealedName })

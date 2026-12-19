@@ -26,6 +26,7 @@ import {
   openProfile,
   openSpaceName,
   randomKey,
+  deriveDeviceKeys,
   sealChannelName,
   sealInviteKey,
   sealInvitePreview,
@@ -249,5 +250,16 @@ describe('mailbox', () => {
     ).rejects.toThrow()
     const other = await createMailboxKey()
     await expect(openMailbox(address, other.priv, data)).rejects.toThrow()
+  })
+})
+
+describe('derived device keys', () => {
+  it('are stable per account, space and device and differ otherwise', () => {
+    const seed = randomKey()
+    const a = deriveDeviceKeys(seed, 'space_1', 'device_1', 'm', 'd')
+    const again = deriveDeviceKeys(seed, 'space_1', 'device_1', 'm', 'd')
+    expect(toBase64Url(a.signaturePublicKey)).toBe(toBase64Url(again.signaturePublicKey))
+    const other = deriveDeviceKeys(seed, 'space_2', 'device_1', 'm', 'd')
+    expect(toBase64Url(other.signaturePublicKey)).not.toBe(toBase64Url(a.signaturePublicKey))
   })
 })

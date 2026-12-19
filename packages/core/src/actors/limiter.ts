@@ -14,6 +14,10 @@ export class LimiterActor {
     this.env = env
   }
 
+  check(input: { key: string }): boolean {
+    return this.buckets.has(input.key, this.env.clock.now())
+  }
+
   take(input: { key: string; cost?: number }): boolean {
     return this.buckets.take(input.key, this.env.clock.now(), input.cost ?? 1)
   }

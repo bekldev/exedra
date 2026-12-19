@@ -102,7 +102,12 @@ export type SocketTarget =
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024
 
-type Auth = 'none' | 'session' | 'member'
+/**
+ * none: anonymous, every request costs network budget. secret: proven by a member secret that
+ * cannot be guessed, so only failed attempts cost budget; a member with many spaces, or many
+ * people behind one address, can still sign in to all of them.
+ */
+type Auth = 'none' | 'secret' | 'session' | 'member'
 
 interface HandlerContext {
   request: Request
@@ -208,8 +213,12 @@ export function createApi(deps: ApiDeps) {
     return header.slice(7).trim()
   }
 
+  function networkKey(ctx: RequestContext): Promise<string> {
+    return sha256(`exedra-rl:${networkPrefix(ctx.clientIp)}`)
+  }
+
   async function limitAnonymous(ctx: RequestContext): Promise<void> {
-    const limiterKey = await sha256(`exedra-rl:${networkPrefix(ctx.clientIp)}`)
+    const limiterKey = await networkKey(ctx)
     if (!(await dir.limiter(limiterKey).take({ key: limiterKey }))) fail(ErrorCode.rateLimited)
   }
 
@@ -493,7 +502,7 @@ export function createApi(deps: ApiDeps) {
     return json({ spaceId })
   })
 
-  route('POST', '/s/:id/auth', 'none', async (c) => {
+  route('POST', '/s/:id/auth', 'secret', async (c) => {
     const spaceId = id(c.params[0])
     const body = await c.body(SpaceAuthRequest)
     await dir.space(spaceId).auth({
@@ -512,7 +521,7 @@ export function createApi(deps: ApiDeps) {
     return json({ token, expiresAt })
   })
 
-  route('POST', '/s/:id/devices', 'none', async (c) => {
+  route('POST', '/s/:id/devices', 'secret', async (c) => {
     const body = await c.body(RegisterDeviceRequest)
     await dir.space(id(c.params[0])).registerDevice({
       memberId: body.memberId,
@@ -648,7 +657,13 @@ export function createApi(deps: ApiDeps) {
 
   route('POST', '/s/:id/key-packages', 'member', async (c) => {
     const body = await c.body(KeyPackageUpload)
-    return json(await space(c).uploadKeyPackages({ ...who(c), keyPackages: body.keyPackages }))
+    return json(
+      await space(c).uploadKeyPackages({
+        ...who(c),
+        keyPackages: body.keyPackages,
+        replace: body.replace === true,
+      }),
+    )
   })
 
   route('GET', '/s/:id/key-packages', 'member', async (c) =>
@@ -807,23 +822,37 @@ export function createApi(deps: ApiDeps) {
         const params = match.slice(1)
         let session = noSession
         let member = noMember
+        let secretLimit: string | null = null
         if (r.auth === 'session') {
           session = await authenticateSession(request)
         } else if (r.auth === 'member') {
           member = await verifyMemberToken(bearer(request), id(params[0]))
+        } else if (r.auth === 'secret') {
+          secretLimit = await networkKey(ctx)
+          if (!(await dir.limiter(secretLimit).check({ key: secretLimit }))) {
+            fail(ErrorCode.rateLimited)
+          }
         } else {
           await limitAnonymous(ctx)
         }
-        return await r.handler({
-          request,
-          url,
-          params,
-          session,
-          member,
-          origin,
-          rpId,
-          body: (schema) => readBody(request, schema),
-        })
+        try {
+          return await r.handler({
+            request,
+            url,
+            params,
+            session,
+            member,
+            origin,
+            rpId,
+            body: (schema) => readBody(request, schema),
+          })
+        } catch (err) {
+          const code = toApiError(err).code
+          if (secretLimit && (code === ErrorCode.unauthorized || code === ErrorCode.notFound)) {
+            await dir.limiter(secretLimit).take({ key: secretLimit })
+          }
+          throw err
+        }
       }
       return errorResponse(new ApiError(ErrorCode.notFound))
     } catch (err) {

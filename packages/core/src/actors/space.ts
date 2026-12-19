@@ -320,7 +320,8 @@ export class SpaceActor {
         input.memberId,
       ),
     )
-    if (!device) fail(ErrorCode.unauthorized)
+    // The secret is proven, so saying that only this device is missing reveals nothing.
+    if (!device) fail(ErrorCode.forbidden)
   }
 
   /** Another device of an existing member joins the space. */
@@ -789,10 +790,14 @@ export class SpaceActor {
   uploadKeyPackages(
     input: Who & {
       keyPackages: { ciphersuite: CiphersuiteName; data: string; lastResort: boolean }[]
+      replace?: boolean
     },
   ): { counts: Record<string, number> } {
     this.requireMember(input)
-    this.env.sql.transaction(() => this.storeKeyPackages(input.mdid, input.keyPackages))
+    this.env.sql.transaction(() => {
+      if (input.replace) this.env.sql.exec(`DELETE FROM key_packages WHERE mdid = ?`, input.mdid)
+      this.storeKeyPackages(input.mdid, input.keyPackages)
+    })
     this.broadcast({ v: 2, type: 'sync' })
     return this.keyPackageCounts(input)
   }

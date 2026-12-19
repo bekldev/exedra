@@ -37,7 +37,16 @@ import {
   wireformats,
   zeroOutUint8Array,
 } from 'ts-mls'
-import { type CiphersuiteName, bytesEqual, fromUtf8, toBase64Url, utf8 } from '@exedra/protocol'
+import { ed25519 } from '@noble/curves/ed25519.js'
+import {
+  type CiphersuiteName,
+  bytesEqual,
+  fromBase64Url,
+  fromUtf8,
+  toBase64Url,
+  utf8,
+} from '@exedra/protocol'
+import { context, derive, mac } from './primitives.ts'
 
 export class MlsProtocolError extends Error {
   override name = 'MlsProtocolError'
@@ -134,6 +143,30 @@ export async function createDeviceKeys(memberId: string, mdid: string): Promise<
   const impl = await suiteImpl('MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519')
   const pair = await generateSignatureKeyPair(impl)
   return { memberId, mdid, signaturePublicKey: pair.publicKey, signaturePrivateKey: pair.signKey }
+}
+
+/**
+ * The same device key, derived again from the account seed. A device that signed out and in
+ * again keeps its pseudonym and key, so the messages it sent before still verify. Every device
+ * of the account can derive it, which grants nothing beyond the member key they already share.
+ */
+export function deriveDeviceKeys(
+  seed: string,
+  spaceId: string,
+  deviceId: string,
+  memberId: string,
+  mdid: string,
+): DeviceKeys {
+  const priv = derive(
+    mac(fromBase64Url(seed), context('exedra device key v2', spaceId, deviceId)),
+    'exedra device key v2',
+  )
+  return {
+    memberId,
+    mdid,
+    signaturePublicKey: ed25519.getPublicKey(priv),
+    signaturePrivateKey: priv,
+  }
 }
 
 /** Signs with a device key, whichever format the local WebCrypto produced it in. */

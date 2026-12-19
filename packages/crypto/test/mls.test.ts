@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { CIPHERSUITES, type CiphersuiteName, fromBase64Url, utf8, fromUtf8 } from '@exedra/protocol'
+import {
+  CIPHERSUITES,
+  type CiphersuiteName,
+  fromBase64Url,
+  fromUtf8,
+  toBase64Url,
+  utf8,
+} from '@exedra/protocol'
 import {
   type DeviceKeys,
   type GroupHandle,
@@ -10,6 +17,10 @@ import {
   createSpaceGroup,
   createDeviceKeys,
   createKeyPackages,
+  deriveDeviceKeys,
+  randomKey,
+  signWithDevice,
+  verifySignature,
   decodeGroup,
   encodeGroup,
   encryptApplication,
@@ -27,8 +38,15 @@ interface Device {
   upload: { data: string }[]
 }
 
-async function device(memberId: string, mdid: string, suite: CiphersuiteName): Promise<Device> {
-  const keys = await createDeviceKeys(memberId, mdid)
+async function device(
+  memberId: string,
+  mdid: string,
+  suite: CiphersuiteName,
+  derived = false,
+): Promise<Device> {
+  const keys = derived
+    ? deriveDeviceKeys(randomKey(), 'space_00001', `${mdid}-device`, memberId, mdid)
+    : await createDeviceKeys(memberId, mdid)
   const kp = await createKeyPackages(keys, suite, 2, false)
   return { keys, packages: kp.stored, upload: kp.upload }
 }
@@ -55,7 +73,10 @@ for (const suite of CIPHERSUITES) {
     it('adds devices, exchanges messages and survives a state round-trip', async () => {
       const alice = await device('user_alice', 'dev_alice1', suite)
       const bob = await device('user_bob01', 'dev_bob001', suite)
-      const bob2 = await device('user_bob01', 'dev_bob002', suite)
+      // Raw derived Ed25519 keys work next to keys from the local WebCrypto.
+      const bob2 = await device('user_bob01', 'dev_bob002', suite, true)
+      const sig = await signWithDevice(bob2.keys, utf8('m'))
+      expect(verifySignature(bob2.keys.signaturePublicKey, utf8('m'), toBase64Url(sig))).toBe(true)
 
       let aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
       const commit = await commitMembershipChanges(

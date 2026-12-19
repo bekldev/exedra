@@ -44,6 +44,13 @@ export class TokenBuckets {
     this.refillPerSecond = refillPerSecond
   }
 
+  /** Whether `cost` tokens are available, without taking them. */
+  has(key: string, now: number, cost = 1): boolean {
+    const b = this.buckets.get(key)
+    if (!b) return this.capacity >= cost
+    return Math.min(this.capacity, b.tokens + ((now - b.at) / 1000) * this.refillPerSecond) >= cost
+  }
+
   take(key: string, now: number, cost = 1): boolean {
     const b = this.buckets.get(key) ?? { tokens: this.capacity, at: now }
     const tokens = Math.min(this.capacity, b.tokens + ((now - b.at) / 1000) * this.refillPerSecond)

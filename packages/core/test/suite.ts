@@ -571,6 +571,26 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       await expectFailure(alice.api('POST', '/init', init), 'conflict')
     })
 
+    it('removes and re-adds a device that lost its group state, with fresh key packages', async () => {
+      const h = await setup()
+      const { members } = await guildWith(h, 2)
+      const [alice, bob] = members as [Member, Member]
+      await commitPending(alice)
+      await bob.api('POST', '/rejoin')
+      let sync = await alice.api<SyncResponse>('POST', '/sync')
+      expect(sync.removes).toEqual([{ memberId: bob.memberId, mdid: bob.mdid }])
+      await commitPending(alice)
+      await bob.api('POST', '/key-packages', {
+        replace: true,
+        keyPackages: [{ ciphersuite: SUITE, data: opaque('fresh'), lastResort: true }],
+      })
+      sync = await alice.api<SyncResponse>('POST', '/sync')
+      expect(sync.adds).toEqual([
+        { memberId: bob.memberId, mdid: bob.mdid, keyPackage: opaque('fresh') },
+      ])
+      expect(sync.keyIndex).toBe(1)
+    })
+
     it('requires a new space key after someone leaves before anyone can send again', async () => {
       const h = await setup()
       const { members, channelId } = await guildWith(h, 3)
@@ -669,6 +689,11 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
         }),
         'unauthorized',
       )
+      // With the right secret, an unregistered device learns that only the device is missing.
+      await expectFailure(
+        new Member(bob.client, spaceId, bob.memberId, laptop.mdid, bob.memberSecret).auth(),
+        'forbidden',
+      )
       await bob.client.api('POST', `/s/${spaceId}/devices`, {
         memberId: bob.memberId,
         secret: bob.memberSecret,
@@ -690,6 +715,15 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       await expectFailure(alice.api('DELETE', `/devices/${laptop.mdid}`), 'forbidden')
       await bob.api('DELETE', `/devices/${laptop.mdid}`)
       await expectFailure(bob2.snapshot(), 'forbidden')
+      await expectFailure(bob2.auth(), 'forbidden')
+      await expectFailure(
+        bob.client.api('POST', `/s/${spaceId}/devices`, {
+          memberId: bob.memberId,
+          secret: bob.memberSecret,
+          device: laptop,
+        }),
+        'conflict',
+      )
       expect((await alice.snapshot()).mls.rotationNeeded).toBe(true)
       await bob.api('PUT', '/secret', { secretHash: await hashSecret(secret()) })
       await expectFailure(bob.auth(), 'unauthorized')
@@ -892,6 +926,24 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
         limited = res.status === 429
       }
       expect(limited).toBe(true)
+    })
+
+    it('lets members sign in to many spaces from one network, but limits wrong secrets', async () => {
+      const h = await setup()
+      const { members, spaceId } = await guildWith(h, 1)
+      const [owner] = members as [Member]
+      const ip = `192.168.${Math.floor(Math.random() * 250)}.9`
+      const attempt = (secret: string) =>
+        h.fetch(`/api/v2/s/${spaceId}/auth`, {
+          method: 'POST',
+          body: { memberId: owner.memberId, secret, mdid: owner.mdid },
+          ip,
+        })
+      for (let i = 0; i < 40; i++) expect((await attempt(owner.memberSecret)).status).toBe(200)
+      let limited = false
+      for (let i = 0; i < 30 && !limited; i++) limited = (await attempt(secret())).status === 429
+      expect(limited).toBe(true)
+      expect((await attempt(owner.memberSecret)).status).toBe(429)
     })
   })
 }
