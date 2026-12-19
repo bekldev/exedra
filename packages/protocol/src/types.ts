@@ -80,8 +80,12 @@ export interface SpaceInvite {
 export interface MlsStatus {
   generation: number
   ciphersuite: CiphersuiteName
+  /** False after a reset until a device starts the new group. */
+  initialized: boolean
   epoch: number
   keyIndex: number
+  /** Someone left or lost a device: the next commit must introduce a new space key. */
+  rotationNeeded: boolean
   lastSeq: number
   inGroup: boolean
   pendingAdds: number
@@ -122,6 +126,7 @@ export interface SyncResponse {
   generation: number
   epoch: number
   keyIndex: number
+  rotationNeeded: boolean
   adds: PendingAdd[]
   removes: { memberId: string; mdid: string }[]
   missingKeyPackages: string[]
@@ -144,6 +149,8 @@ export interface WelcomeItem {
   seq: number
   generation: number
   data: string
+  /** The handover of the commit that added this device: every space key so far. */
+  handover: string | null
 }
 
 export interface MailboxItem {

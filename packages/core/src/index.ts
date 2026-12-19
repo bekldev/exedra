@@ -5,27 +5,27 @@ export * from './config.ts'
 export * from './errors.ts'
 export * from './http.ts'
 export { createWebAuthnVerifier } from './webauthn.ts'
-export { UserActor } from './actors/user.ts'
-export { GuildActor } from './actors/guild.ts'
+export { AccountActor } from './actors/account.ts'
+export { SpaceActor } from './actors/space.ts'
 export { ChannelActor } from './actors/channel.ts'
 export { UsageActor } from './actors/usage.ts'
 export { LimiterActor } from './actors/limiter.ts'
 
 import type { ActorEnv, ActorKind } from './actor.ts'
-import { UserActor } from './actors/user.ts'
-import { GuildActor } from './actors/guild.ts'
+import { AccountActor } from './actors/account.ts'
+import { SpaceActor } from './actors/space.ts'
 import { ChannelActor } from './actors/channel.ts'
 import { UsageActor } from './actors/usage.ts'
 import { LimiterActor } from './actors/limiter.ts'
 
-export type AnyActor = UserActor | GuildActor | ChannelActor | UsageActor | LimiterActor
+export type AnyActor = AccountActor | SpaceActor | ChannelActor | UsageActor | LimiterActor
 
 export function createActor(kind: ActorKind, env: ActorEnv): AnyActor {
   switch (kind) {
-    case 'user':
-      return new UserActor(env)
-    case 'guild':
-      return new GuildActor(env)
+    case 'account':
+      return new AccountActor(env)
+    case 'space':
+      return new SpaceActor(env)
     case 'channel':
       return new ChannelActor(env)
     case 'usage':

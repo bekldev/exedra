@@ -95,10 +95,20 @@ describe('space keys and history', () => {
       mdid: 'mdid_alice1',
       msgId: 'msg_00000001',
     }
-    const old = await encryptMessage(keys, ctx, { v: 2, t: 'text', body: 'alt', rev: 0 }, device.sign)
+    const old = await encryptMessage(
+      keys,
+      ctx,
+      { v: 2, t: 'text', body: 'alt', rev: 0 },
+      device.sign,
+    )
     keys.push(createSpaceKey())
     const ctx2 = { ...ctx, keyIndex: 1, msgId: 'msg_00000002' }
-    const fresh = await encryptMessage(keys, ctx2, { v: 2, t: 'text', body: 'neu', rev: 0 }, device.sign)
+    const fresh = await encryptMessage(
+      keys,
+      ctx2,
+      { v: 2, t: 'text', body: 'neu', rev: 0 },
+      device.sign,
+    )
 
     const later = [...keys]
     const a = await decryptMessage(later, ctx, old)
@@ -121,7 +131,12 @@ describe('space keys and history', () => {
       mdid: 'mdid_alice1',
       msgId: 'msg_00000001',
     }
-    const data = await encryptMessage(keys, ctx, { v: 2, t: 'text', body: 'x', rev: 0 }, device.sign)
+    const data = await encryptMessage(
+      keys,
+      ctx,
+      { v: 2, t: 'text', body: 'x', rev: 0 },
+      device.sign,
+    )
     await expect(decryptMessage(keys, { ...ctx, channelId: 'chan_other1' }, data)).rejects.toThrow()
     await expect(decryptMessage(keys, { ...ctx, memberId: 'member_bob01' }, data)).rejects.toThrow()
     const other = await deviceSigner()
@@ -157,9 +172,15 @@ describe('member keys', () => {
     const device = await createDeviceKeys('member_alice', 'mdid_alice1')
     const deviceKey = toBase64Url(device.signaturePublicKey)
     const cert = certifyDevice(alice.priv, spaceId, 'member_alice', 'mdid_alice1', deviceKey)
-    expect(verifyDeviceCert(alice.pub, spaceId, 'member_alice', 'mdid_alice1', deviceKey, cert)).toBe(true)
-    expect(verifyDeviceCert(bob.pub, spaceId, 'member_alice', 'mdid_alice1', deviceKey, cert)).toBe(false)
-    expect(verifyDeviceCert(alice.pub, spaceId, 'member_alice', 'mdid_other', deviceKey, cert)).toBe(false)
+    expect(
+      verifyDeviceCert(alice.pub, spaceId, 'member_alice', 'mdid_alice1', deviceKey, cert),
+    ).toBe(true)
+    expect(verifyDeviceCert(bob.pub, spaceId, 'member_alice', 'mdid_alice1', deviceKey, cert)).toBe(
+      false,
+    )
+    expect(
+      verifyDeviceCert(alice.pub, spaceId, 'member_alice', 'mdid_other', deviceKey, cert),
+    ).toBe(false)
 
     const a = { memberId: 'member_alice', signingKey: alice.pub }
     const b = { memberId: 'member_bob01', signingKey: bob.pub }
@@ -177,7 +198,9 @@ describe('invites', () => {
     expect(parts.code).not.toBe(secret)
     expect(parts.codeHash).not.toBe(parts.code)
     const preview = await sealInvitePreview(parts.key, spaceId, { v: 2, name: 'Lesekreis' })
-    expect((await openInvitePreview(inviteParts(secret).key, spaceId, preview)).name).toBe('Lesekreis')
+    expect((await openInvitePreview(inviteParts(secret).key, spaceId, preview)).name).toBe(
+      'Lesekreis',
+    )
 
     const keys = [createSpaceKey()]
     const sealed = await sealInviteKey(keys, spaceId, parts.codeHash, parts.key)
@@ -186,9 +209,13 @@ describe('invites', () => {
 
     const member = createSigningKey()
     const proof = joinProof(inviteProofKey(parts.key), spaceId, 'member_bob01', member.pub)
-    expect(checkJoinProof(inviteProofKey(opened), spaceId, 'member_bob01', member.pub, proof)).toBe(true)
+    expect(checkJoinProof(inviteProofKey(opened), spaceId, 'member_bob01', member.pub, proof)).toBe(
+      true,
+    )
     const fake = createSigningKey()
-    expect(checkJoinProof(inviteProofKey(opened), spaceId, 'member_bob01', fake.pub, proof)).toBe(false)
+    expect(checkJoinProof(inviteProofKey(opened), spaceId, 'member_bob01', fake.pub, proof)).toBe(
+      false,
+    )
   })
 })
 
@@ -207,12 +234,19 @@ describe('mailbox', () => {
       peerKey: createSigningKey().pub,
       from: 'member_alice',
     }
-    const data = await sealMailbox(address, recipient.pub, { memberId: 'member_alice', priv: sender.priv }, invite)
+    const data = await sealMailbox(
+      address,
+      recipient.pub,
+      { memberId: 'member_alice', priv: sender.priv },
+      invite,
+    )
     const opened = await openMailbox(address, recipient.priv, data)
     expect(opened.invite).toEqual(invite)
     expect(opened.verify(sender.pub)).toBe(true)
     expect(opened.verify(createSigningKey().pub)).toBe(false)
-    await expect(openMailbox({ spaceId, to: 'member_carol' }, recipient.priv, data)).rejects.toThrow()
+    await expect(
+      openMailbox({ spaceId, to: 'member_carol' }, recipient.priv, data),
+    ).rejects.toThrow()
     const other = await createMailboxKey()
     await expect(openMailbox(address, other.priv, data)).rejects.toThrow()
   })

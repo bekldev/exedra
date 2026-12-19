@@ -61,8 +61,18 @@ for (const suite of CIPHERSUITES) {
       const commit = await commitMembershipChanges(
         aliceGroup,
         [
-          { memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey },
-          { memberId: 'user_bob01', mdid: 'dev_bob002', keyPackage: bob2.upload[0]!.data, signatureKey: bob2.keys.signaturePublicKey },
+          {
+            memberId: 'user_bob01',
+            mdid: 'dev_bob001',
+            keyPackage: bob.upload[0]!.data,
+            signatureKey: bob.keys.signaturePublicKey,
+          },
+          {
+            memberId: 'user_bob01',
+            mdid: 'dev_bob002',
+            keyPackage: bob2.upload[0]!.data,
+            signatureKey: bob2.keys.signaturePublicKey,
+          },
         ],
         [],
         fromBase64Url,
@@ -104,7 +114,14 @@ for (const suite of CIPHERSUITES) {
       let aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
       const c = await commitMembershipChanges(
         aliceGroup,
-        [{ memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey }],
+        [
+          {
+            memberId: 'user_bob01',
+            mdid: 'dev_bob001',
+            keyPackage: bob.upload[0]!.data,
+            signatureKey: bob.keys.signaturePublicKey,
+          },
+        ],
         [],
         fromBase64Url,
       )
@@ -124,7 +141,14 @@ for (const suite of CIPHERSUITES) {
       await expect(
         commitMembershipChanges(
           aliceGroup,
-          [{ memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: mallory.upload[0]!.data, signatureKey: mallory.keys.signaturePublicKey }],
+          [
+            {
+              memberId: 'user_bob01',
+              mdid: 'dev_bob001',
+              keyPackage: mallory.upload[0]!.data,
+              signatureKey: mallory.keys.signaturePublicKey,
+            },
+          ],
           [],
           fromBase64Url,
         ),
@@ -139,8 +163,18 @@ for (const suite of CIPHERSUITES) {
       const c1 = await commitMembershipChanges(
         aliceGroup,
         [
-          { memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey },
-          { memberId: 'user_carol', mdid: 'dev_carol1', keyPackage: carol.upload[0]!.data, signatureKey: carol.keys.signaturePublicKey },
+          {
+            memberId: 'user_bob01',
+            mdid: 'dev_bob001',
+            keyPackage: bob.upload[0]!.data,
+            signatureKey: bob.keys.signaturePublicKey,
+          },
+          {
+            memberId: 'user_carol',
+            mdid: 'dev_carol1',
+            keyPackage: carol.upload[0]!.data,
+            signatureKey: carol.keys.signaturePublicKey,
+          },
         ],
         [],
         fromBase64Url,
@@ -173,7 +207,14 @@ for (const suite of CIPHERSUITES) {
       aliceGroup = old.group
       const c = await commitMembershipChanges(
         aliceGroup,
-        [{ memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey }],
+        [
+          {
+            memberId: 'user_bob01',
+            mdid: 'dev_bob001',
+            keyPackage: bob.upload[0]!.data,
+            signatureKey: bob.keys.signaturePublicKey,
+          },
+        ],
         [],
         fromBase64Url,
       )
@@ -188,7 +229,14 @@ for (const suite of CIPHERSUITES) {
       let aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
       const c = await commitMembershipChanges(
         aliceGroup,
-        [{ memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey }],
+        [
+          {
+            memberId: 'user_bob01',
+            mdid: 'dev_bob001',
+            keyPackage: bob.upload[0]!.data,
+            signatureKey: bob.keys.signaturePublicKey,
+          },
+        ],
         [],
         fromBase64Url,
       )

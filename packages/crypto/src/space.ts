@@ -304,7 +304,10 @@ export async function sealInviteKey(
   inviteKey: Uint8Array,
 ) {
   const aad = context('exedra invite key v2', spaceId, codeHash)
-  return { keyIndex: current(keys), data: await sealIndexed(keys, current(keys), 'invite', aad, inviteKey) }
+  return {
+    keyIndex: current(keys),
+    data: await sealIndexed(keys, current(keys), 'invite', aad, inviteKey),
+  }
 }
 
 export function openInviteKey(keys: string[], spaceId: string, codeHash: string, data: string) {

@@ -1,4 +1,4 @@
-import type { ApiErrorBody } from '@exedra/protocol'
+import { ACCOUNT_PREFIX, type ApiErrorBody } from '@exedra/protocol'
 import type { ApiError } from './errors.ts'
 
 export const API_SECURITY_HEADERS: Record<string, string> = {
@@ -52,7 +52,11 @@ export function errorResponse(err: ApiError): Response {
   return json(body, err.status)
 }
 
-export const SESSION_COOKIE = '__Host-exedra_session'
+/**
+ * The session cookie is only sent to account endpoints, never with space requests, so the
+ * server cannot link a space request to an account through it.
+ */
+export const SESSION_COOKIE = '__Secure-exedra_session'
 
 export function readCookie(request: Request, name: string): string | null {
   const header = request.headers.get('Cookie')
@@ -65,11 +69,11 @@ export function readCookie(request: Request, name: string): string | null {
 }
 
 export function sessionCookie(token: string, maxAgeSeconds: number): string {
-  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAgeSeconds}`
+  return `${SESSION_COOKIE}=${token}; Path=${ACCOUNT_PREFIX}; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAgeSeconds}`
 }
 
 export function clearSessionCookie(): string {
-  return `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
+  return `${SESSION_COOKIE}=; Path=${ACCOUNT_PREFIX}; HttpOnly; Secure; SameSite=Strict; Max-Age=0`
 }
 
 /** Truncates an address to its network prefix so the full IP never leaves this function. */

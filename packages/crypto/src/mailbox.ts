@@ -1,4 +1,11 @@
-import { type DmInvite, DmInvite as DmInviteSchema, fromBase64Url, fromUtf8, toBase64Url, utf8 } from '@exedra/protocol'
+import {
+  type DmInvite,
+  DmInvite as DmInviteSchema,
+  fromBase64Url,
+  fromUtf8,
+  toBase64Url,
+  utf8,
+} from '@exedra/protocol'
 import { suiteImpl } from './mls.ts'
 import { CryptoFormatError, concat, context, signWith, verifySignature } from './primitives.ts'
 import type { SigningKeyPair } from './primitives.ts'
@@ -35,7 +42,10 @@ export async function sealMailbox(
 ): Promise<string> {
   const { hpke } = await suiteImpl(MAILBOX_SUITE)
   const json = JSON.stringify(DmInviteSchema.parse({ ...invite, from: sender.memberId }))
-  const sig = signWith(sender.priv, context('exedra mailbox sig v2', address.spaceId, address.to, json))
+  const sig = signWith(
+    sender.priv,
+    context('exedra mailbox sig v2', address.spaceId, address.to, json),
+  )
   const plaintext = utf8(JSON.stringify({ c: json, s: sig }))
   const pub = await hpke.importPublicKey(fromBase64Url(recipientKey))
   const { ct, enc } = await hpke.seal(pub, plaintext, info(address))

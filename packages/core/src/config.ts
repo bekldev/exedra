@@ -7,9 +7,13 @@ export interface CoreConfig {
   sessionTtlMs: number
   challengeTtlMs: number
   linkTtlMs: number
-  /** Ciphertexts older than this are deleted even if some device never fetched them. */
-  messageRetentionMs: number
-  welcomeRetentionMs: number
+  /** Lifetime of a member token for space requests. */
+  memberTokenTtlMs: number
+  ticketTtlMs: number
+  /** MLS commits and welcomes are kept this long; messages are kept for good. */
+  handshakeRetentionMs: number
+  /** Expired invites stay this long so members can still check join proofs made with them. */
+  inviteRetentionMs: number
   /** Estimated monthly egress budget for calls, kept below the free 1,000 GB. */
   monthlyMediaBudgetBytes: number
   callLimits: CallLimits
@@ -35,8 +39,10 @@ export function defaultConfig(sessionSigningKey: string): CoreConfig {
     sessionTtlMs: 30 * 86_400_000,
     challengeTtlMs: 5 * 60_000,
     linkTtlMs: 5 * 60_000,
-    messageRetentionMs: 30 * 86_400_000,
-    welcomeRetentionMs: 30 * 86_400_000,
+    memberTokenTtlMs: 10 * 60_000,
+    ticketTtlMs: 5 * 60_000,
+    handshakeRetentionMs: 30 * 86_400_000,
+    inviteRetentionMs: 30 * 86_400_000,
     monthlyMediaBudgetBytes: 800 * 1_000_000_000,
     callLimits: DEFAULT_CALL_LIMITS,
     callHeartbeatMs: 30_000,

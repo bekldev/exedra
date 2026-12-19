@@ -9,6 +9,7 @@ import {
   type MediaProvider,
   type PasskeyVerifier,
   type SocketAttachment,
+  type ServerEvent,
   type SocketHub,
   type SqlStorage,
   type SqlValue,
@@ -19,12 +20,12 @@ import {
   invokeActor,
   unwrapRpc,
 } from '@exedra/core'
-import { type ServerEvent, randomId } from '@exedra/protocol'
+import { randomId } from '@exedra/protocol'
 import { createRealtimeMedia } from './realtime.ts'
 
 export interface Env {
-  USER: DurableObjectNamespace<ActorObject>
-  GUILD: DurableObjectNamespace<ActorObject>
+  ACCOUNT: DurableObjectNamespace<ActorObject>
+  SPACE: DurableObjectNamespace<ActorObject>
   CHANNEL: DurableObjectNamespace<ActorObject>
   USAGE: DurableObjectNamespace<ActorObject>
   LIMITER: DurableObjectNamespace<ActorObject>
@@ -148,8 +149,8 @@ function directoryFor(env: Env): Directory {
   const get = <T>(ns: DurableObjectNamespace<ActorObject>, name: string): T =>
     rpcProxy<T>(ns.get(ns.idFromName(name)))
   return {
-    user: (id) => get(env.USER, id),
-    guild: (id) => get(env.GUILD, id),
+    account: (id) => get(env.ACCOUNT, id),
+    space: (id) => get(env.SPACE, id),
     channel: (id) => get(env.CHANNEL, id),
     usage: () => get(env.USAGE, 'global'),
     limiter: (key) => get(env.LIMITER, key),
@@ -203,7 +204,7 @@ export function createCloudflareApp(options: CloudflareAppOptions) {
         this.ctx.acceptWebSocket(server)
         server.serializeAttachment(attachment)
         server.send(
-          JSON.stringify({ v: 1, type: 'hello', connId: attachment.connId } satisfies ServerEvent),
+          JSON.stringify({ v: 2, type: 'hello', connId: attachment.connId } satisfies ServerEvent),
         )
         return new Response(null, { status: 101, webSocket: client })
       }
@@ -252,15 +253,11 @@ export function createCloudflareApp(options: CloudflareAppOptions) {
         return env.ASSETS ? env.ASSETS.fetch(request) : new Response('Not found', { status: 404 })
       }
       const api = apiFor(env)
-      if (url.pathname.startsWith('/api/v1/ws/')) {
+      if (api.isSocketPath(url.pathname)) {
         const target = await api.authorizeSocket(request)
         if (!target.ok) return target.response
-        const ns = target.kind === 'user' ? env.USER : env.GUILD
-        const attachment: SocketAttachment = {
-          connId: randomId(),
-          userId: target.identity.userId,
-          deviceId: target.identity.deviceId,
-        }
+        const ns = target.kind === 'account' ? env.ACCOUNT : env.SPACE
+        const attachment: SocketAttachment = { connId: randomId(), ...target.attachment }
         const headers = new Headers(request.headers)
         headers.set(SOCKET_HEADER, JSON.stringify(attachment))
         return ns.get(ns.idFromName(target.id)).fetch(new Request(request, { headers }))
@@ -271,9 +268,9 @@ export function createCloudflareApp(options: CloudflareAppOptions) {
 
   return {
     worker,
-    UserDO: actorClass('user'),
-    GuildDO: actorClass('guild'),
-    ChannelDO: actorClass('channel'),
+    AccountDO: actorClass('account'),
+    SpaceDO: actorClass('space'),
+    ChannelStoreDO: actorClass('channel'),
     UsageDO: actorClass('usage'),
     LimiterDO: actorClass('limiter'),
   }

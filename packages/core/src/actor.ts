@@ -7,8 +7,8 @@ import type {
   SocketHub,
   SqlStorage,
 } from './ports.ts'
-import type { UserActor } from './actors/user.ts'
-import type { GuildActor } from './actors/guild.ts'
+import type { AccountActor } from './actors/account.ts'
+import type { SpaceActor } from './actors/space.ts'
 import type { ChannelActor } from './actors/channel.ts'
 import type { UsageActor } from './actors/usage.ts'
 import type { LimiterActor } from './actors/limiter.ts'
@@ -23,8 +23,8 @@ export type Remote<T> = {
 }
 
 export interface Directory {
-  user(id: string): Remote<UserActor>
-  guild(id: string): Remote<GuildActor>
+  account(id: string): Remote<AccountActor>
+  space(id: string): Remote<SpaceActor>
   channel(id: string): Remote<ChannelActor>
   usage(): Remote<UsageActor>
   limiter(key: string): Remote<LimiterActor>
@@ -47,4 +47,4 @@ export interface ActorHooks {
   socketClosed?(attachment: SocketAttachment): void
 }
 
-export type ActorKind = 'user' | 'guild' | 'channel' | 'usage' | 'limiter'
+export type ActorKind = 'account' | 'space' | 'channel' | 'usage' | 'limiter'

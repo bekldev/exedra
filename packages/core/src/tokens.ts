@@ -18,7 +18,7 @@ function hmacKey(secret: string): Promise<CryptoKey> {
   return key
 }
 
-export type TokenPurpose = 'session' | 'register' | 'login' | 'link'
+export type TokenPurpose = 'session' | 'register' | 'login' | 'link' | 'member' | 'ticket'
 
 interface TokenBase {
   p: TokenPurpose
@@ -68,7 +68,8 @@ export async function verifyToken<T extends TokenBase>(
 
 export interface SessionToken extends TokenBase {
   p: 'session'
-  u: string
+  /** Account id. */
+  a: string
   d: string
   s: string
 }
@@ -76,8 +77,21 @@ export interface SessionToken extends TokenBase {
 export interface ChallengeToken extends TokenBase {
   p: 'register' | 'login' | 'link'
   c: string
-  u?: string
+  a?: string
   d?: string
-  n?: string
   l?: string
+}
+
+/** Short-lived proof that a device is a member of a space. Carries only pseudonyms. */
+export interface MemberToken extends TokenBase {
+  p: 'member'
+  s: string
+  m: string
+  d: string
+}
+
+/** Lets an account create or join one space without telling the account which one. */
+export interface TicketToken extends TokenBase {
+  p: 'ticket'
+  c: string
 }

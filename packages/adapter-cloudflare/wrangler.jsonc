@@ -15,9 +15,9 @@
   },
   "durable_objects": {
     "bindings": [
-      { "name": "USER", "class_name": "UserDO" },
-      { "name": "GUILD", "class_name": "GuildDO" },
-      { "name": "CHANNEL", "class_name": "ChannelDO" },
+      { "name": "ACCOUNT", "class_name": "AccountDO" },
+      { "name": "SPACE", "class_name": "SpaceDO" },
+      { "name": "CHANNEL", "class_name": "ChannelStoreDO" },
       { "name": "USAGE", "class_name": "UsageDO" },
       { "name": "LIMITER", "class_name": "LimiterDO" },
     ],
@@ -26,6 +26,13 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["UserDO", "GuildDO", "ChannelDO", "UsageDO", "LimiterDO"],
+    },
+    // Protocol v2 (pseudonymous spaces and lasting history). Deleting the v1 classes erases
+    // all of their accounts, guilds and messages.
+    {
+      "tag": "v2",
+      "deleted_classes": ["UserDO", "GuildDO", "ChannelDO"],
+      "new_sqlite_classes": ["AccountDO", "SpaceDO", "ChannelStoreDO"],
     },
   ],
   // The free Realtime allowance (1,000 GB per month) is shared by every environment on the
@@ -37,9 +44,9 @@
       "vars": { "MEDIA_BUDGET_GB": "100" },
       "durable_objects": {
         "bindings": [
-          { "name": "USER", "class_name": "UserDO" },
-          { "name": "GUILD", "class_name": "GuildDO" },
-          { "name": "CHANNEL", "class_name": "ChannelDO" },
+          { "name": "ACCOUNT", "class_name": "AccountDO" },
+          { "name": "SPACE", "class_name": "SpaceDO" },
+          { "name": "CHANNEL", "class_name": "ChannelStoreDO" },
           { "name": "USAGE", "class_name": "UsageDO" },
           { "name": "LIMITER", "class_name": "LimiterDO" },
         ],
@@ -50,9 +57,9 @@
       "vars": { "MEDIA_BUDGET_GB": "650" },
       "durable_objects": {
         "bindings": [
-          { "name": "USER", "class_name": "UserDO" },
-          { "name": "GUILD", "class_name": "GuildDO" },
-          { "name": "CHANNEL", "class_name": "ChannelDO" },
+          { "name": "ACCOUNT", "class_name": "AccountDO" },
+          { "name": "SPACE", "class_name": "SpaceDO" },
+          { "name": "CHANNEL", "class_name": "ChannelStoreDO" },
           { "name": "USAGE", "class_name": "UsageDO" },
           { "name": "LIMITER", "class_name": "LimiterDO" },
         ],
