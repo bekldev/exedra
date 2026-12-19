@@ -57,7 +57,7 @@ jobs:
           URL: ${{ steps.deploy.outputs.deployment-url }}
         run: |
           if [ -z "$URL" ]; then echo "::warning::No deployment URL reported, smoke test skipped"; exit 0; fi
-          status=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v1/auth/login/options" \
+          status=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/api/v2/account/login/options" \
             -H "Origin: $URL" -H 'Content-Type: application/json' -d '{}')
           echo "login options: $status"
           test "$status" = 200
