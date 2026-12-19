@@ -1,123 +1,189 @@
-import type { ChannelKind, CiphersuiteName, Role, TrackKind } from './schemas.ts'
+import type { ChannelKind, CiphersuiteName, Role, SpaceKind, TrackKind } from './schemas.ts'
+
+// ---------- Account ----------
 
 export interface DeviceInfo {
   id: string
+  /** Encrypted with the account key; empty until the device has set it. */
   label: string
   createdAt: number
   lastSeenDay: number
 }
 
-export interface GuildSummary {
-  id: string
-  name: string
-  role: Role
-}
-
-export interface DmSummary {
-  channelId: string
-  peerId: string
-  peerName: string
-}
-
-export interface MeResponse {
-  userId: string
+export interface AccountResponse {
+  accountId: string
   deviceId: string
-  displayName: string
   devices: DeviceInfo[]
-  guilds: GuildSummary[]
-  dms: DmSummary[]
+  /** The account key wrapped for the passkey this session signed in with, if it has one. */
+  wrappedKey: string | null
 }
 
-export interface ChannelInfo {
+export interface SessionStarted {
+  accountId: string
+  deviceId: string
+  /** True when the server created a new device for this sign-in. */
+  newDevice: boolean
+  wrappedKey: string | null
+}
+
+export interface KeyringItem {
   id: string
-  name: string
+  version: number
+  data: string
+}
+
+export interface LinkCreated {
+  linkId: string
+  expiresAt: number
+}
+
+// ---------- Spaces ----------
+
+export interface SpaceDevice {
+  mdid: string
+  signatureKey: string
+  /** Signature by the member key over the device key. */
+  cert: string
+  createdAt: number
+  removed: boolean
+}
+
+export interface SpaceMember {
+  memberId: string
+  role: Role
+  signingKey: string
+  mailboxKey: string
+  keySig: string
+  profile: string | null
+  /** Former members stay listed so their old messages keep a name and a verifiable key. */
+  left: boolean
+  joinedAt: number
+  devices: SpaceDevice[]
+  /** Proof that the member knew the invite or join secret. Checked by clients before they add it. */
+  join: { invite: string | null; proof: string } | null
+}
+
+export interface SpaceChannel {
+  id: string
   kind: ChannelKind
+  name: string | null
   position: number
 }
 
-export interface MemberInfo {
-  userId: string
-  displayName: string
-  role: Role
-  deviceIds: string[]
-}
-
-export interface GuildSnapshot {
-  id: string
-  name: string
-  myRole: Role
-  channels: ChannelInfo[]
-  members: MemberInfo[]
-  calls: Record<string, CallParticipant[]>
-}
-
-export interface InvitePreview {
-  guildId: string
-  guildName: string
-  memberCount: number
+export interface SpaceInvite {
+  codeHash: string
+  /** The invite key, sealed with the space key that was current when the invite was made. */
+  sealedKey: { keyIndex: number; data: string }
   expiresAt: number
 }
 
-export interface InviteCreated {
-  code: string
-  expiresAt: number
-}
-
-export interface ChannelState {
-  channelId: string
-  kind: ChannelKind | 'dm'
+export interface MlsStatus {
   generation: number
   ciphersuite: CiphersuiteName
+  /** False after a reset until a device starts the new group. */
   initialized: boolean
   epoch: number
+  keyIndex: number
+  /** Someone left or lost a device: the next commit must introduce a new space key. */
+  rotationNeeded: boolean
   lastSeq: number
   inGroup: boolean
-  joinedSeq: number | null
   pendingAdds: number
   pendingRemoves: number
 }
 
+export interface SpaceSnapshot {
+  spaceId: string
+  kind: SpaceKind
+  name: string | null
+  myMemberId: string
+  myMdid: string
+  members: SpaceMember[]
+  channels: SpaceChannel[]
+  invites: SpaceInvite[]
+  calls: Record<string, CallParticipant[]>
+  mls: MlsStatus
+}
+
+export interface MemberToken {
+  token: string
+  expiresAt: number
+}
+
+export interface InvitePreview {
+  preview: string
+  memberCount: number
+  expiresAt: number
+}
+
 export interface PendingAdd {
-  userId: string
-  deviceId: string
+  memberId: string
+  mdid: string
   keyPackage: string
 }
 
 export interface SyncResponse {
   generation: number
   epoch: number
+  keyIndex: number
+  rotationNeeded: boolean
   adds: PendingAdd[]
-  removes: { userId: string; deviceId: string }[]
+  removes: { memberId: string; mdid: string }[]
   missingKeyPackages: string[]
 }
 
-export interface StoredMessage {
+export interface HandshakeItem {
   seq: number
   generation: number
   epoch: number
-  kind: 'app' | 'commit' | 'reset'
-  senderUserId: string
-  senderDeviceId: string
+  kind: 'commit' | 'reset'
+  senderMdid: string
+  data: string
+  handover: string | null
+  keyIndex: number
+  ts: number
+}
+
+export interface WelcomeItem {
+  id: number
+  seq: number
+  generation: number
+  data: string
+  /** The handover of the commit that added this device: every space key so far. */
+  handover: string | null
+}
+
+export interface MailboxItem {
+  id: number
   data: string
   ts: number
+}
+
+// ---------- Messages ----------
+
+export interface StoredMessage {
+  seq: number
+  msgId: string
+  keyIndex: number
+  memberId: string
+  mdid: string
+  data: string
+  ts: number
+  editedTs: number | null
 }
 
 export interface MessagesPage {
   messages: StoredMessage[]
   lastSeq: number
-  deleted: number[]
+  /** True when older messages exist before the first one returned. */
+  more: boolean
 }
 
-export interface WelcomeItem {
-  id: number
-  channelId: string
-  generation: number
-  data: string
-}
+// ---------- Calls ----------
 
 export interface CallParticipant {
-  userId: string
-  deviceId: string
+  memberId: string
+  mdid: string
   muted: boolean
   camera: boolean
   screen: boolean
@@ -145,7 +211,7 @@ export interface CallLimits {
 
 export interface PulledTrack {
   mid: string
-  deviceId: string
+  mdid: string
   kind: TrackKind
 }
 
@@ -155,20 +221,26 @@ export interface PullResponse {
   tracks: PulledTrack[]
 }
 
-export type ChannelEvent =
-  | { kind: 'message'; message: StoredMessage }
-  | { kind: 'deleted'; seq: number }
-  | { kind: 'sync'; reason: 'members' | 'reset' | 'rejoin' }
+// ---------- Events ----------
 
-export type ServerEvent =
-  | { v: 1; type: 'hello'; connId: string }
-  | { v: 1; type: 'account_changed' }
-  | { v: 1; type: 'guild_changed'; guildId: string }
-  | { v: 1; type: 'guild_removed'; guildId: string }
-  | { v: 1; type: 'welcome'; channelId: string }
-  | { v: 1; type: 'channel'; channelId: string; event: ChannelEvent }
-  | { v: 1; type: 'call'; channelId: string; participants: CallParticipant[] }
-  | { v: 1; type: 'session_revoked' }
+export type AccountEvent =
+  | { v: 2; type: 'hello'; connId: string }
+  | { v: 2; type: 'account_changed' }
+  | { v: 2; type: 'keyring_changed'; id: string }
+  | { v: 2; type: 'session_revoked' }
+
+export type SpaceEvent =
+  | { v: 2; type: 'hello'; connId: string }
+  | { v: 2; type: 'space_changed' }
+  | { v: 2; type: 'space_removed' }
+  | { v: 2; type: 'message'; channelId: string; message: StoredMessage }
+  | { v: 2; type: 'message_updated'; channelId: string; message: StoredMessage }
+  | { v: 2; type: 'message_deleted'; channelId: string; seq: number }
+  | { v: 2; type: 'handshake'; seq: number }
+  | { v: 2; type: 'sync' }
+  | { v: 2; type: 'welcome' }
+  | { v: 2; type: 'mailbox' }
+  | { v: 2; type: 'call'; channelId: string; participants: CallParticipant[] }
 
 export interface ApiErrorBody {
   error: string

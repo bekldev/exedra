@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { Menu, Mic, MicOff, MonitorUp, PhoneOff, Video, VideoOff } from 'lucide-react'
-import type { CallParticipant, ChannelInfo, GuildSnapshot } from '@exedra/protocol'
+import type { CallParticipant } from '@exedra/protocol'
 import { Avatar } from '../components/Avatar.tsx'
 import { type MessageKey, t } from '../i18n/index.ts'
 import { activeSession, joinCall, leaveCall, useActiveCall } from '../lib/activeCall.ts'
 import { callsSupported } from '../lib/call.ts'
 import { isApiError } from '../lib/api.ts'
 import { useEngine, useNames } from '../lib/hooks.ts'
-import { useApp } from '../lib/store.ts'
+import { type ChannelView as ChannelInfo, type SpaceView, useApp } from '../lib/store.ts'
 
 /** Stable empty list: a new [] per render would make the store selector loop forever. */
 const NO_PARTICIPANTS: CallParticipant[] = []
@@ -61,17 +61,19 @@ function elapsed(since: number, now: number): string {
 }
 
 export function CallView({
-  guild,
+  space,
   channel,
   onMenu,
 }: {
-  guild: GuildSnapshot
+  space: SpaceView
   channel: ChannelInfo
   onMenu: () => void
 }) {
   const engine = useEngine()
   const names = useNames()
-  const me = useApp((s) => s.me)!
+  const myName = useApp((s) => s.account?.displayName ?? '')
+  const myMdid = engine.space(space.spaceId)?.mdid ?? ''
+  const channelName = channel.name ?? '…'
   const participants = useApp((s) => s.calls[channel.id] ?? NO_PARTICIPANTS)
   const call = useActiveCall()
   const inThisCall = call?.channelId === channel.id
@@ -94,7 +96,7 @@ export function CallView({
     setBusy(true)
     setError(null)
     try {
-      await joinCall(engine, channel.id)
+      await joinCall(engine, space.spaceId, channel.id)
     } catch (err) {
       setError(joinError(err))
     } finally {
@@ -117,7 +119,7 @@ export function CallView({
   const session = activeSession()
   const remoteVideo = call?.remote.filter((r) => r.kind !== 'audio') ?? []
   const remoteAudio = call?.remote.filter((r) => r.kind === 'audio') ?? []
-  const withVideo = new Set(remoteVideo.filter((r) => r.kind === 'video').map((r) => r.deviceId))
+  const withVideo = new Set(remoteVideo.filter((r) => r.kind === 'video').map((r) => r.mdid))
 
   return (
     <div className="call">
@@ -132,9 +134,9 @@ export function CallView({
             <Menu size={20} strokeWidth={1.5} aria-hidden="true" />
           </button>
           <div className="titles">
-            <h1 className="headline-md">{channel.name}</h1>
+            <h1 className="headline-md">{channelName}</h1>
             <p className="body-sm muted">
-              {guild.name} · {t('call.participants', { count: participants.length })}
+              {space.name ?? '…'} · {t('call.participants', { count: participants.length })}
               {inThisCall && call
                 ? ` · ${t('call.encrypted')} · ${elapsed(call.joinedAt, now)}`
                 : ''}
@@ -169,47 +171,39 @@ export function CallView({
                     key={r.mid}
                     stream={r.stream}
                     label={t('call.sharing', {
-                      name: names(
-                        participants.find((p) => p.deviceId === r.deviceId)?.userId ?? '',
-                      ),
+                      name: names(participants.find((p) => p.mdid === r.mdid)?.memberId ?? ''),
                     })}
                     screen
                   />
                 ))}
               {call.camera ? (
-                <VideoTile
-                  stream={call.camera}
-                  label={t('call.you', { name: me.displayName })}
-                  muted
-                />
+                <VideoTile stream={call.camera} label={t('call.you', { name: myName })} muted />
               ) : (
                 <div className="tile">
-                  <Avatar name={me.displayName} self />
+                  <Avatar name={myName} self />
                   <span className="caption">
                     {call.muted ? (
                       <MicOff size={12} strokeWidth={1.5} aria-label={t('call.muted')} />
                     ) : null}
-                    {t('call.you', { name: me.displayName })}
+                    {t('call.you', { name: myName })}
                   </span>
                 </div>
               )}
               {participants
-                .filter((p) => p.deviceId !== engine.device.deviceId)
+                .filter((p) => p.mdid !== myMdid)
                 .map((p) => {
-                  const video = remoteVideo.find(
-                    (r) => r.deviceId === p.deviceId && r.kind === 'video',
-                  )
+                  const video = remoteVideo.find((r) => r.mdid === p.mdid && r.kind === 'video')
                   return video ? (
-                    <VideoTile key={p.deviceId} stream={video.stream} label={names(p.userId)} />
+                    <VideoTile key={p.mdid} stream={video.stream} label={names(p.memberId)} />
                   ) : (
-                    <div key={p.deviceId} className="tile">
-                      <Avatar name={names(p.userId)} />
+                    <div key={p.mdid} className="tile">
+                      <Avatar name={names(p.memberId)} />
                       <span className="caption">
                         {p.muted ? (
                           <MicOff size={12} strokeWidth={1.5} aria-label={t('call.muted')} />
                         ) : null}
-                        {names(p.userId)}
-                        {!withVideo.has(p.deviceId) && p.camera ? ` · ${t('common.loading')}` : ''}
+                        {names(p.memberId)}
+                        {!withVideo.has(p.mdid) && p.camera ? ` · ${t('common.loading')}` : ''}
                       </span>
                     </div>
                   )
@@ -220,11 +214,11 @@ export function CallView({
             </>
           ) : (
             <div className="empty">
-              <h2 className="title-lg">{channel.name}</h2>
+              <h2 className="title-lg">{channelName}</h2>
               <p className="body-sm muted">
                 {participants.length > 0
                   ? t('call.othersIn', {
-                      names: participants.map((p) => names(p.userId)).join(', '),
+                      names: participants.map((p) => names(p.memberId)).join(', '),
                     })
                   : t('call.nobody')}
               </p>

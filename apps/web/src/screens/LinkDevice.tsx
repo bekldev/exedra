@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { linkControlCode } from '@exedra/crypto'
+import { useState } from 'react'
+import { type LinkTarget, linkControlCode } from '@exedra/crypto'
 import { type MessageKey, t } from '../i18n/index.ts'
 import { isApiError } from '../lib/api.ts'
 import { linkThisDevice } from '../lib/session.ts'
@@ -7,18 +7,10 @@ import { navigate } from '../lib/store.ts'
 import { OnboardingFrame } from './Welcome.tsx'
 
 /** Shown on the new device after it opened a link from the QR code. */
-export function LinkDevice({
-  target,
-}: {
-  target: { userId: string; linkId: string; secret: string }
-}) {
-  const [code, setCode] = useState<string | null>(null)
+export function LinkDevice({ target }: { target: LinkTarget }) {
+  const code = linkControlCode(target.secret)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<MessageKey | null>(null)
-
-  useEffect(() => {
-    void linkControlCode(target.secret).then(setCode)
-  }, [target.secret])
 
   const confirm = async () => {
     setBusy(true)
@@ -45,7 +37,7 @@ export function LinkDevice({
           <p className="body-lg muted">{t('link.confirmIntro')}</p>
         </div>
         <div className="code-display" aria-label={t('link.controlCode')}>
-          {code ?? '··· ···'}
+          {code}
         </div>
         <p className="body-sm muted">{t('link.ownKeys')}</p>
         {error ? (
@@ -58,7 +50,7 @@ export function LinkDevice({
             type="button"
             className="btn btn-primary btn-block"
             onClick={confirm}
-            disabled={busy || !code}
+            disabled={busy}
           >
             {busy ? t('auth.waiting') : t('link.confirmButton')}
           </button>

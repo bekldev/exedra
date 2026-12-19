@@ -1,38 +1,47 @@
 import type { z } from 'zod'
 import {
+  ACCOUNT_PREFIX,
   API_PREFIX,
-  AckRequest,
+  AcceptInviteRequest,
   CallStateRequest,
   CloseTracksRequest,
   CommitRequest,
   CreateChannelRequest,
-  CreateDmRequest,
-  CreateGuildRequest,
   CreateInviteRequest,
+  CreateSpaceRequest,
+  DeviceLabelRequest,
+  EditMessageRequest,
   ErrorCode,
   Id,
   InitGroupRequest,
+  JoinDmRequest,
   KeyPackageUpload,
-  LIMITS,
+  KeyringPutRequest,
+  LinkClaimRequest,
   LinkCreateRequest,
   LinkOptionsRequest,
   LinkVerifyRequest,
   LoginOptionsRequest,
   LoginVerifyRequest,
+  MailboxPostRequest,
+  ProfileRequest,
   PullTracksRequest,
   PushTracksRequest,
+  RegisterDeviceRequest,
   RegisterOptionsRequest,
   RegisterVerifyRequest,
   RenameChannelRequest,
-  RenameGuildRequest,
+  RenameSpaceRequest,
   RenegotiateRequest,
   ResetGroupRequest,
+  RotateSecretRequest,
   SendMessageRequest,
   SetRoleRequest,
-  UpdateProfileRequest,
+  SpaceAuthRequest,
+  SpaceTicketRequest,
+  WrappedKeyRequest,
   fromBase64Url,
   randomId,
-  utf8,
 } from '@exedra/protocol'
 import type { Directory } from './actor.ts'
 import type { CoreConfig } from './config.ts'
@@ -46,8 +55,15 @@ import {
   readCookie,
   sessionCookie,
 } from './http.ts'
-import type { Clock, PasskeyVerifier, WebAuthnJsonObject } from './ports.ts'
-import { type ChallengeToken, type SessionToken, signToken, verifyToken } from './tokens.ts'
+import type { Clock, PasskeyVerifier, SocketAttachment, WebAuthnJsonObject } from './ports.ts'
+import {
+  type ChallengeToken,
+  type MemberToken,
+  type SessionToken,
+  type TicketToken,
+  signToken,
+  verifyToken,
+} from './tokens.ts'
 import { sha256 } from './util.ts'
 
 export interface ApiDeps {
@@ -62,33 +78,53 @@ export interface RequestContext {
   clientIp: string | null
 }
 
-export interface Identity {
-  userId: string
+export interface Session {
+  accountId: string
   deviceId: string
   sessionId: string
-  displayName: string
+  credentialId: string
+}
+
+export interface Member {
+  spaceId: string
+  memberId: string
+  mdid: string
 }
 
 export type SocketTarget =
-  | { ok: true; kind: 'user' | 'guild'; id: string; identity: Identity }
+  | {
+      ok: true
+      kind: 'account' | 'space'
+      id: string
+      attachment: Omit<SocketAttachment, 'connId'>
+    }
   | { ok: false; response: Response }
 
-const MAX_BODY_BYTES = 2 * 1024 * 1024
+const MAX_BODY_BYTES = 4 * 1024 * 1024
+
+/**
+ * none: anonymous, every request costs network budget. secret: proven by a member secret that
+ * cannot be guessed, so only failed attempts cost budget; a member with many spaces, or many
+ * people behind one address, can still sign in to all of them.
+ */
+type Auth = 'none' | 'secret' | 'session' | 'member'
+
+interface HandlerContext {
+  request: Request
+  url: URL
+  params: string[]
+  session: Session
+  member: Member
+  origin: string
+  rpId: string
+  body<T extends z.ZodType>(schema: T): Promise<z.infer<T>>
+}
 
 interface Route {
   method: string
   pattern: RegExp
-  auth: boolean
+  auth: Auth
   handler: (ctx: HandlerContext) => Promise<Response>
-}
-
-interface HandlerContext {
-  request: Request
-  params: string[]
-  identity: Identity
-  origin: string
-  rpId: string
-  body<T extends z.ZodType>(schema: T): Promise<z.infer<T>>
 }
 
 function id(value: string | undefined): string {
@@ -97,9 +133,34 @@ function id(value: string | undefined): string {
   return parsed.data
 }
 
+function seqParam(value: string | undefined): number {
+  const n = Number(value)
+  if (!Number.isSafeInteger(n) || n < 1) fail(ErrorCode.badRequest)
+  return n
+}
+
+function optionalInt(url: URL, name: string): number | undefined {
+  const raw = url.searchParams.get(name)
+  if (raw === null) return undefined
+  const n = Number(raw)
+  if (!Number.isSafeInteger(n) || n < 0) fail(ErrorCode.badRequest)
+  return n
+}
+
+/** Hash under which the server keeps secrets it must recognise but never needs to know. */
+export async function hashSecret(secret: string): Promise<string> {
+  let bytes: Uint8Array
+  try {
+    bytes = fromBase64Url(secret)
+  } catch {
+    fail(ErrorCode.badRequest)
+  }
+  return sha256(bytes)
+}
+
 export function createApi(deps: ApiDeps) {
-  const { directory, verifier, config, clock } = deps
-  const dir = directory
+  const { directory: dir, verifier, config, clock } = deps
+  const key = config.sessionSigningKey
 
   async function readBody<T extends z.ZodType>(request: Request, schema: T): Promise<z.infer<T>> {
     const length = Number(request.headers.get('Content-Length') ?? '0')
@@ -117,14 +178,10 @@ export function createApi(deps: ApiDeps) {
     return parsed.data
   }
 
-  async function issueSession(
-    userId: string,
-    deviceId: string,
-    sessionId: string,
-  ): Promise<string> {
-    const token = await signToken<SessionToken>(config.sessionSigningKey, {
+  async function issueSession(accountId: string, deviceId: string, sessionId: string) {
+    const token = await signToken<SessionToken>(key, {
       p: 'session',
-      u: userId,
+      a: accountId,
       d: deviceId,
       s: sessionId,
       e: clock.now() + config.sessionTtlMs,
@@ -132,34 +189,42 @@ export function createApi(deps: ApiDeps) {
     return sessionCookie(token, Math.floor(config.sessionTtlMs / 1000))
   }
 
-  async function authenticate(request: Request, cost = 1): Promise<Identity> {
+  async function authenticateSession(request: Request): Promise<Session> {
     const token = readCookie(request, SESSION_COOKIE)
     if (!token) fail(ErrorCode.unauthorized)
-    const session = await verifyToken<SessionToken>(
-      config.sessionSigningKey,
-      token,
-      'session',
-      clock.now(),
-    )
+    const session = await verifyToken<SessionToken>(key, token, 'session', clock.now())
     if (!session) fail(ErrorCode.unauthorized)
-    const { displayName } = await dir.user(session.u).authorize({
-      sessionId: session.s,
-      deviceId: session.d,
-      cost,
-    })
-    return { userId: session.u, deviceId: session.d, sessionId: session.s, displayName }
+    const { credentialId } = await dir
+      .account(session.a)
+      .authorize({ sessionId: session.s, deviceId: session.d })
+    return { accountId: session.a, deviceId: session.d, sessionId: session.s, credentialId }
+  }
+
+  async function verifyMemberToken(token: string | null, spaceId: string): Promise<Member> {
+    if (!token) fail(ErrorCode.unauthorized)
+    const payload = await verifyToken<MemberToken>(key, token, 'member', clock.now())
+    if (!payload || payload.s !== spaceId) fail(ErrorCode.unauthorized)
+    return { spaceId: payload.s, memberId: payload.m, mdid: payload.d }
+  }
+
+  function bearer(request: Request): string | null {
+    const header = request.headers.get('Authorization')
+    if (!header?.startsWith('Bearer ')) return null
+    return header.slice(7).trim()
+  }
+
+  function networkKey(ctx: RequestContext): Promise<string> {
+    return sha256(`exedra-rl:${networkPrefix(ctx.clientIp)}`)
   }
 
   async function limitAnonymous(ctx: RequestContext): Promise<void> {
-    const key = await sha256(`exedra-rl:${networkPrefix(ctx.clientIp)}`)
-    if (!(await dir.limiter(key).take({ key }))) fail(ErrorCode.rateLimited)
+    const limiterKey = await networkKey(ctx)
+    if (!(await dir.limiter(limiterKey).take({ key: limiterKey }))) fail(ErrorCode.rateLimited)
   }
 
-  async function challengeToken(
-    payload: Omit<ChallengeToken, 'e' | 'c'>,
-  ): Promise<{ token: string; challenge: string }> {
+  async function challengeToken(payload: Omit<ChallengeToken, 'e' | 'c'>) {
     const challenge = randomId(32)
-    const token = await signToken<ChallengeToken>(config.sessionSigningKey, {
+    const token = await signToken<ChallengeToken>(key, {
       ...payload,
       c: challenge,
       e: clock.now() + config.challengeTtlMs,
@@ -167,63 +232,45 @@ export function createApi(deps: ApiDeps) {
     return { token, challenge }
   }
 
-  async function openChallenge(
-    token: string,
-    purpose: ChallengeToken['p'],
-  ): Promise<ChallengeToken> {
-    const payload = await verifyToken<ChallengeToken>(
-      config.sessionSigningKey,
-      token,
-      purpose,
-      clock.now(),
-    )
+  async function openChallenge(token: string, purpose: ChallengeToken['p']) {
+    const payload = await verifyToken<ChallengeToken>(key, token, purpose, clock.now())
     if (!payload) fail(ErrorCode.unauthorized)
     return payload
   }
 
-  async function linkSecretHash(secret: string): Promise<string> {
-    const bytes = fromBase64Url(secret)
-    const prefix = utf8('exedra link v1')
-    const all = new Uint8Array(prefix.length + bytes.length)
-    all.set(prefix)
-    all.set(bytes, prefix.length)
-    return sha256(all)
-  }
-
-  async function dmChannelId(a: string, b: string): Promise<string> {
-    const [x, y] = a < b ? [a, b] : [b, a]
-    return (await sha256(`exedra-dm:${config.sessionSigningKey}:${x}:${y}`)).slice(0, 22)
+  /** The account signed a commitment to (space id, nonce); check it matches this space. */
+  async function checkTicket(ticket: string, spaceId: string, nonce: string): Promise<void> {
+    const payload = await verifyToken<TicketToken>(key, ticket, 'ticket', clock.now())
+    if (!payload) fail(ErrorCode.unauthorized)
+    if (payload.c !== (await sha256(`exedra-space-ticket:${spaceId}:${nonce}`))) {
+      fail(ErrorCode.unauthorized)
+    }
   }
 
   const routes: Route[] = []
-  const route = (method: string, path: string, auth: boolean, handler: Route['handler']) => {
+  const route = (method: string, path: string, auth: Auth, handler: Route['handler']) => {
     const pattern = new RegExp(`^${API_PREFIX}${path.replace(/:[a-z]+/g, '([^/]+)')}$`)
     routes.push({ method, pattern, auth, handler })
   }
 
   // ---------- Registration and sign-in ----------
 
-  route('POST', '/auth/register/options', false, async (c) => {
+  route('POST', '/account/register/options', 'none', async (c) => {
     const body = await c.body(RegisterOptionsRequest)
-    const userId = randomId()
+    const accountId = randomId()
     const deviceId = randomId()
-    const { token, challenge } = await challengeToken({
-      p: 'register',
-      u: userId,
-      d: deviceId,
-      n: body.displayName,
-    })
+    const { token, challenge } = await challengeToken({ p: 'register', a: accountId, d: deviceId })
     const options = await verifier.registrationOptions({
       rpId: c.rpId,
       rpName: config.rpName,
-      userId,
-      userName: body.displayName,
+      userId: accountId,
+      userName: body.passkeyName,
       challenge,
     })
     return json({ options, token })
   })
 
-  route('POST', '/auth/register/verify', false, async (c) => {
+  route('POST', '/account/register/verify', 'none', async (c) => {
     const body = await c.body(RegisterVerifyRequest)
     const t = await openChallenge(body.token, 'register')
     const credential = await verifier.verifyRegistration({
@@ -233,39 +280,38 @@ export function createApi(deps: ApiDeps) {
       expectedRpId: c.rpId,
     })
     const sessionId = randomId()
-    await dir.user(t.u!).createAccount({
-      userId: t.u!,
-      displayName: t.n!,
+    await dir.account(t.a!).createAccount({
+      accountId: t.a!,
       deviceId: t.d!,
       deviceLabel: body.deviceLabel,
       credential,
+      wrappedKey: body.wrappedKey ?? null,
+      keyring: body.keyring,
       sessionId,
       sessionExpiresAt: clock.now() + config.sessionTtlMs,
       challengeHash: await sha256(t.c),
     })
-    return json({ userId: t.u, deviceId: t.d }, 200, {
-      'Set-Cookie': await issueSession(t.u!, t.d!, sessionId),
+    return json({ accountId: t.a, deviceId: t.d, newDevice: true, wrappedKey: null }, 200, {
+      'Set-Cookie': await issueSession(t.a!, t.d!, sessionId),
     })
   })
 
-  route('POST', '/auth/login/options', false, async (c) => {
+  route('POST', '/account/login/options', 'none', async (c) => {
     await c.body(LoginOptionsRequest)
     const { token, challenge } = await challengeToken({ p: 'login' })
     const options = await verifier.authenticationOptions({ rpId: c.rpId, challenge })
     return json({ options, token })
   })
 
-  route('POST', '/auth/login/verify', false, async (c) => {
+  route('POST', '/account/login/verify', 'none', async (c) => {
     const body = await c.body(LoginVerifyRequest)
     const t = await openChallenge(body.token, 'login')
     const response = body.response as { id: string; response?: { userHandle?: unknown } }
-    const userId = id(
+    const accountId = id(
       typeof response.response?.userHandle === 'string' ? response.response.userHandle : undefined,
     )
-    const credential = await dir
-      .user(userId)
-      .getCredential({ credentialId: response.id })
-      .catch(() => null)
+    const account = dir.account(accountId)
+    const credential = await account.getCredential({ credentialId: response.id }).catch(() => null)
     if (!credential) fail(ErrorCode.unauthorized)
     const { newCounter } = await verifier.verifyAuthentication({
       response: body.response as WebAuthnJsonObject,
@@ -275,8 +321,7 @@ export function createApi(deps: ApiDeps) {
       credential,
     })
     const sessionId = randomId()
-    const user = dir.user(userId)
-    const { deviceId, newDevice } = await user.completeLogin({
+    const result = await account.completeLogin({
       credentialId: credential.id,
       newCounter,
       challengeHash: await sha256(t.c),
@@ -284,53 +329,63 @@ export function createApi(deps: ApiDeps) {
       expiresAt: clock.now() + config.sessionTtlMs,
       deviceId: body.deviceId,
       newDeviceId: randomId(),
-      deviceLabel: body.deviceLabel,
     })
-    if (newDevice) await user.announceDevices()
-    return json({ userId, deviceId, newDevice }, 200, {
-      'Set-Cookie': await issueSession(userId, deviceId, sessionId),
+    return json({ accountId, ...result }, 200, {
+      'Set-Cookie': await issueSession(accountId, result.deviceId, sessionId),
     })
   })
 
-  route('POST', '/auth/logout', true, async (c) => {
-    await dir.user(c.identity.userId).logout({ sessionId: c.identity.sessionId })
+  route('POST', '/account/logout', 'session', async (c) => {
+    await dir.account(c.session.accountId).logout({ sessionId: c.session.sessionId })
     return json({ ok: true }, 200, { 'Set-Cookie': clearSessionCookie() })
   })
 
   // ---------- Device linking ----------
 
-  route('POST', '/me/links', true, async (c) => {
+  route('POST', '/account/links', 'session', async (c) => {
     const body = await c.body(LinkCreateRequest)
-    return json(await dir.user(c.identity.userId).createLink({ secretHash: body.secretHash }))
+    const linkId = randomId()
+    const { expiresAt } = await dir
+      .account(c.session.accountId)
+      .createLink({ linkId, proofHash: body.proofHash, transfer: body.transfer })
+    return json({ linkId, expiresAt })
   })
 
-  route('POST', '/link/options', false, async (c) => {
+  route('POST', '/account/links/:id/claim', 'session', async (c) => {
+    const body = await c.body(LinkClaimRequest)
+    return json(
+      await dir
+        .account(c.session.accountId)
+        .claimLink({ linkId: id(c.params[0]), proofHash: await hashSecret(body.proof) }),
+    )
+  })
+
+  route('POST', '/account/link/options', 'none', async (c) => {
     const body = await c.body(LinkOptionsRequest)
-    const secretHash = await linkSecretHash(body.secret)
-    const { displayName } = await dir
-      .user(body.userId)
-      .checkLink({ linkId: body.linkId, secretHash })
+    await dir
+      .account(body.accountId)
+      .checkLink({ linkId: body.linkId, proofHash: await hashSecret(body.proof) })
     const deviceId = randomId()
     const { token, challenge } = await challengeToken({
       p: 'link',
-      u: body.userId,
+      a: body.accountId,
       d: deviceId,
       l: body.linkId,
     })
     const options = await verifier.registrationOptions({
       rpId: c.rpId,
       rpName: config.rpName,
-      userId: body.userId,
-      userName: displayName,
+      userId: body.accountId,
+      userName: 'Exedra',
       challenge,
     })
-    return json({ options, token, displayName })
+    return json({ options, token })
   })
 
-  route('POST', '/link/verify', false, async (c) => {
+  route('POST', '/account/link/verify', 'none', async (c) => {
     const body = await c.body(LinkVerifyRequest)
     const t = await openChallenge(body.token, 'link')
-    if (t.u !== body.userId || t.l !== body.linkId) fail(ErrorCode.unauthorized)
+    if (t.a !== body.accountId || t.l !== body.linkId) fail(ErrorCode.unauthorized)
     const credential = await verifier.verifyRegistration({
       response: body.response as WebAuthnJsonObject,
       expectedChallenge: t.c,
@@ -338,304 +393,404 @@ export function createApi(deps: ApiDeps) {
       expectedRpId: c.rpId,
     })
     const sessionId = randomId()
-    await dir.user(body.userId).addLinkedDevice({
+    const { transfer } = await dir.account(body.accountId).addLinkedDevice({
       linkId: body.linkId,
-      secretHash: await linkSecretHash(body.secret),
+      proofHash: await hashSecret(body.proof),
       deviceId: t.d!,
-      deviceLabel: body.deviceLabel,
+      deviceLabel: '',
       credential,
       sessionId,
       sessionExpiresAt: clock.now() + config.sessionTtlMs,
       challengeHash: await sha256(t.c),
     })
-    return json({ userId: body.userId, deviceId: t.d }, 200, {
-      'Set-Cookie': await issueSession(body.userId, t.d!, sessionId),
+    const result = {
+      accountId: body.accountId,
+      deviceId: t.d,
+      credentialId: credential.id,
+      transfer,
+    }
+    return json(result, 200, {
+      'Set-Cookie': await issueSession(body.accountId, t.d!, sessionId),
     })
   })
 
   // ---------- Account ----------
 
-  route('GET', '/me', true, async (c) =>
-    json(await dir.user(c.identity.userId).me({ deviceId: c.identity.deviceId })),
-  )
-
-  route('PATCH', '/me', true, async (c) => {
-    const body = await c.body(UpdateProfileRequest)
-    await dir.user(c.identity.userId).updateProfile({ displayName: body.displayName })
-    return json({ ok: true })
-  })
-
-  route('DELETE', '/me', true, async (c) => {
-    await dir.user(c.identity.userId).deleteAccount()
-    return json({ ok: true }, 200, { 'Set-Cookie': clearSessionCookie() })
-  })
-
-  route('DELETE', '/me/devices/:id', true, async (c) => {
-    const deviceId = id(c.params[0])
-    await dir.user(c.identity.userId).removeDevice({ deviceId })
-    const extra: Record<string, string> =
-      deviceId === c.identity.deviceId ? { 'Set-Cookie': clearSessionCookie() } : {}
-    return json({ ok: true }, 200, extra)
-  })
-
-  route('POST', '/me/key-packages', true, async (c) => {
-    const body = await c.body(KeyPackageUpload)
-    return json(
-      await dir
-        .user(c.identity.userId)
-        .uploadKeyPackages({ deviceId: c.identity.deviceId, items: body.keyPackages }),
-    )
-  })
-
-  route('GET', '/me/key-packages', true, async (c) =>
-    json(await dir.user(c.identity.userId).keyPackageCounts({ deviceId: c.identity.deviceId })),
-  )
-
-  route('GET', '/me/welcomes', true, async (c) =>
-    json({
-      welcomes: await dir.user(c.identity.userId).listWelcomes({ deviceId: c.identity.deviceId }),
-    }),
-  )
-
-  route('DELETE', '/me/welcomes/:id', true, async (c) => {
-    const welcomeId = Number(c.params[0])
-    if (!Number.isSafeInteger(welcomeId)) fail(ErrorCode.badRequest)
-    await dir
-      .user(c.identity.userId)
-      .deleteWelcome({ deviceId: c.identity.deviceId, id: welcomeId })
-    return json({ ok: true })
-  })
-
-  // ---------- Guilds ----------
-
-  route('POST', '/guilds', true, async (c) => {
-    const body = await c.body(CreateGuildRequest)
-    const me = dir.user(c.identity.userId)
-    if ((await me.guildCount()) >= LIMITS.guildsPerUser) fail(ErrorCode.limitReached)
-    const profile = await me.publicProfile()
-    const guildId = randomId()
-    await dir.guild(guildId).create({
-      guildId,
-      name: body.name,
-      owner: profile,
-      firstChannel: { id: randomId(), name: body.firstChannelName },
-    })
-    return json({ guildId })
-  })
-
-  route('GET', '/guilds/:id', true, async (c) =>
-    json(await dir.guild(id(c.params[0])).snapshot({ userId: c.identity.userId })),
-  )
-
-  route('PATCH', '/guilds/:id', true, async (c) => {
-    const body = await c.body(RenameGuildRequest)
-    await dir.guild(id(c.params[0])).rename({ userId: c.identity.userId, name: body.name })
-    return json({ ok: true })
-  })
-
-  route('DELETE', '/guilds/:id', true, async (c) => {
-    await dir.guild(id(c.params[0])).destroy({ userId: c.identity.userId })
-    return json({ ok: true })
-  })
-
-  route('POST', '/guilds/:id/leave', true, async (c) => {
-    await dir.guild(id(c.params[0])).leave({ userId: c.identity.userId })
-    return json({ ok: true })
-  })
-
-  route('POST', '/guilds/:id/channels', true, async (c) => {
-    const body = await c.body(CreateChannelRequest)
-    const channelId = randomId()
-    await dir
-      .guild(id(c.params[0]))
-      .createChannel({ userId: c.identity.userId, channelId, ...body })
-    return json({ channelId })
-  })
-
-  route('PATCH', '/guilds/:id/channels/:id', true, async (c) => {
-    const body = await c.body(RenameChannelRequest)
-    await dir
-      .guild(id(c.params[0]))
-      .renameChannel({ userId: c.identity.userId, channelId: id(c.params[1]), name: body.name })
-    return json({ ok: true })
-  })
-
-  route('DELETE', '/guilds/:id/channels/:id', true, async (c) => {
-    await dir
-      .guild(id(c.params[0]))
-      .deleteChannel({ userId: c.identity.userId, channelId: id(c.params[1]) })
-    return json({ ok: true })
-  })
-
-  route('POST', '/guilds/:id/invites', true, async (c) => {
-    const body = await c.body(CreateInviteRequest)
-    const code = randomId(16)
-    const expiresAt = clock.now() + body.ttlSeconds * 1000
-    await dir
-      .guild(id(c.params[0]))
-      .createInvite({ userId: c.identity.userId, codeHash: await sha256(code), expiresAt })
-    return json({ code, expiresAt })
-  })
-
-  route('PATCH', '/guilds/:id/members/:id', true, async (c) => {
-    const body = await c.body(SetRoleRequest)
-    await dir
-      .guild(id(c.params[0]))
-      .setRole({ userId: c.identity.userId, targetId: id(c.params[1]), role: body.role })
-    return json({ ok: true })
-  })
-
-  route('DELETE', '/guilds/:id/members/:id', true, async (c) => {
-    await dir.guild(id(c.params[0])).kick({ userId: c.identity.userId, targetId: id(c.params[1]) })
-    return json({ ok: true })
-  })
-
-  route('GET', '/invites/:id/:id', true, async (c) =>
+  route('GET', '/account', 'session', async (c) =>
     json(
-      await dir.guild(id(c.params[0])).previewInvite({ codeHash: await sha256(id(c.params[1])) }),
+      await dir
+        .account(c.session.accountId)
+        .account({ deviceId: c.session.deviceId, credentialId: c.session.credentialId }),
     ),
   )
 
-  route('POST', '/invites/:id/:id', true, async (c) => {
-    const guildId = id(c.params[0])
-    const me = dir.user(c.identity.userId)
-    if ((await me.guildCount()) >= LIMITS.guildsPerUser) fail(ErrorCode.limitReached)
-    const profile = await me.publicProfile()
-    await dir.guild(guildId).acceptInvite({
-      codeHash: await sha256(id(c.params[1])),
-      userId: c.identity.userId,
-      displayName: profile.displayName,
-      deviceIds: profile.deviceIds,
-    })
-    return json({ guildId })
+  route('DELETE', '/account', 'session', async (c) => {
+    await dir.account(c.session.accountId).deleteAccount()
+    return json({ ok: true }, 200, { 'Set-Cookie': clearSessionCookie() })
   })
 
-  // ---------- Direct messages ----------
-
-  route('POST', '/dms', true, async (c) => {
-    const body = await c.body(CreateDmRequest)
-    if (body.userId === c.identity.userId) fail(ErrorCode.badRequest)
-    const me = dir.user(c.identity.userId)
-    const peer = dir.user(body.userId)
-    const existing = await me.findDm({ peerId: body.userId })
-    if (existing) return json({ channelId: existing })
-    const shares = await peer.sharesGuild({ guildIds: await me.guildIds() }).catch(() => false)
-    if (!shares) fail(ErrorCode.forbidden)
-    const [mine, theirs] = await Promise.all([me.publicProfile(), peer.publicProfile()])
-    const channelId = await dmChannelId(c.identity.userId, body.userId)
-    await dir.channel(channelId).setup({
-      channelId,
-      kind: 'dm',
-      parent: { type: 'dm', id: channelId },
-      members: [
-        { userId: mine.userId, deviceIds: mine.deviceIds },
-        { userId: theirs.userId, deviceIds: theirs.deviceIds },
-      ],
-    })
-    await me.addDm({ channelId, peerId: theirs.userId, peerName: theirs.displayName })
-    await peer.addDm({ channelId, peerId: mine.userId, peerName: mine.displayName })
-    return json({ channelId })
-  })
-
-  // ---------- Channels ----------
-
-  const who = (c: HandlerContext) => ({ userId: c.identity.userId, deviceId: c.identity.deviceId })
-
-  route('GET', '/channels/:id', true, async (c) =>
-    json(await dir.channel(id(c.params[0])).state(who(c))),
-  )
-
-  route('POST', '/channels/:id/init', true, async (c) => {
-    const body = await c.body(InitGroupRequest)
-    return json(await dir.channel(id(c.params[0])).initGroup({ ...who(c), ...body }))
-  })
-
-  route('POST', '/channels/:id/sync', true, async (c) =>
-    json(await dir.channel(id(c.params[0])).sync(who(c))),
-  )
-
-  route('POST', '/channels/:id/commit', true, async (c) => {
-    const body = await c.body(CommitRequest)
-    return json(await dir.channel(id(c.params[0])).commit({ ...who(c), ...body }))
-  })
-
-  route('POST', '/channels/:id/messages', true, async (c) => {
-    const body = await c.body(SendMessageRequest)
-    return json(await dir.channel(id(c.params[0])).send({ ...who(c), ...body }))
-  })
-
-  route('GET', '/channels/:id/messages', true, async (c) => {
-    const url = new URL(c.request.url)
-    const after = Number(url.searchParams.get('after') ?? '0')
-    const limit = Number(url.searchParams.get('limit') ?? String(LIMITS.messagesPerPage))
-    if (!Number.isSafeInteger(after) || !Number.isSafeInteger(limit) || after < 0)
-      fail(ErrorCode.badRequest)
-    return json(await dir.channel(id(c.params[0])).list({ ...who(c), after, limit }))
-  })
-
-  route('DELETE', '/channels/:id/messages/:seq', true, async (c) => {
-    const seq = Number(c.params[1])
-    if (!Number.isSafeInteger(seq) || seq < 1) fail(ErrorCode.badRequest)
-    await dir.channel(id(c.params[0])).deleteMessage({ ...who(c), seq })
+  route('PUT', '/account/device-label', 'session', async (c) => {
+    const body = await c.body(DeviceLabelRequest)
+    await dir
+      .account(c.session.accountId)
+      .setDeviceLabel({ deviceId: c.session.deviceId, label: body.label })
     return json({ ok: true })
   })
 
-  route('POST', '/channels/:id/ack', true, async (c) => {
-    const body = await c.body(AckRequest)
-    await dir.channel(id(c.params[0])).ack({ ...who(c), seq: body.seq })
+  route('DELETE', '/account/devices/:id', 'session', async (c) => {
+    const deviceId = id(c.params[0])
+    await dir.account(c.session.accountId).removeDevice({ deviceId })
+    const extra: Record<string, string> =
+      deviceId === c.session.deviceId ? { 'Set-Cookie': clearSessionCookie() } : {}
+    return json({ ok: true }, 200, extra)
+  })
+
+  route('PUT', '/account/wrapped-key', 'session', async (c) => {
+    const body = await c.body(WrappedKeyRequest)
+    await dir
+      .account(c.session.accountId)
+      .setWrappedKey({ credentialId: c.session.credentialId, data: body.data })
     return json({ ok: true })
   })
 
-  route('POST', '/channels/:id/reset', true, async (c) => {
-    const body = await c.body(ResetGroupRequest)
+  route('GET', '/account/keyring', 'session', async (c) =>
+    json(await dir.account(c.session.accountId).keyring()),
+  )
+
+  route('PUT', '/account/keyring/:id', 'session', async (c) => {
+    const body = await c.body(KeyringPutRequest)
     return json(
-      await dir.channel(id(c.params[0])).resetGroup({ ...who(c), ciphersuite: body.ciphersuite }),
+      await dir.account(c.session.accountId).putKeyringItem({ id: id(c.params[0]), ...body }),
     )
   })
 
-  route('POST', '/channels/:id/rejoin', true, async (c) =>
-    json(await dir.channel(id(c.params[0])).rejoin(who(c))),
+  route('DELETE', '/account/keyring/:id', 'session', async (c) => {
+    await dir.account(c.session.accountId).deleteKeyringItem({ id: id(c.params[0]) })
+    return json({ ok: true })
+  })
+
+  route('POST', '/account/space-tickets', 'session', async (c) => {
+    const body = await c.body(SpaceTicketRequest)
+    await dir.account(c.session.accountId).takeSpaceTicket()
+    const ticket = await signToken<TicketToken>(key, {
+      p: 'ticket',
+      c: body.commitment,
+      e: clock.now() + config.ticketTtlMs,
+    })
+    return json({ ticket })
+  })
+
+  // ---------- Spaces: joining and member tokens ----------
+
+  const who = (c: HandlerContext) => ({ memberId: c.member.memberId, mdid: c.member.mdid })
+  const space = (c: HandlerContext) => dir.space(c.member.spaceId)
+
+  route('POST', '/s/:id', 'none', async (c) => {
+    const spaceId = id(c.params[0])
+    const body = await c.body(CreateSpaceRequest)
+    await checkTicket(body.ticket, spaceId, body.nonce)
+    await dir.space(spaceId).create({
+      spaceId,
+      kind: body.kind,
+      name: body.name,
+      ciphersuite: body.ciphersuite,
+      member: body.member,
+      device: body.device,
+      channels: body.channels,
+      joinSecretHash: body.joinSecretHash,
+    })
+    return json({ spaceId })
+  })
+
+  route('POST', '/s/:id/auth', 'secret', async (c) => {
+    const spaceId = id(c.params[0])
+    const body = await c.body(SpaceAuthRequest)
+    await dir.space(spaceId).auth({
+      memberId: body.memberId,
+      secretHash: await hashSecret(body.secret),
+      mdid: body.mdid,
+    })
+    const expiresAt = clock.now() + config.memberTokenTtlMs
+    const token = await signToken<MemberToken>(key, {
+      p: 'member',
+      s: spaceId,
+      m: body.memberId,
+      d: body.mdid,
+      e: expiresAt,
+    })
+    return json({ token, expiresAt })
+  })
+
+  route('POST', '/s/:id/devices', 'secret', async (c) => {
+    const body = await c.body(RegisterDeviceRequest)
+    await dir.space(id(c.params[0])).registerDevice({
+      memberId: body.memberId,
+      secretHash: await hashSecret(body.secret),
+      device: body.device,
+    })
+    return json({ ok: true })
+  })
+
+  route('GET', '/s/:id/invites/:code', 'none', async (c) =>
+    json(
+      await dir
+        .space(id(c.params[0]))
+        .previewInvite({ codeHash: await hashSecret(id(c.params[1])) }),
+    ),
   )
+
+  route('POST', '/s/:id/invites/:code', 'none', async (c) => {
+    const spaceId = id(c.params[0])
+    const body = await c.body(AcceptInviteRequest)
+    await checkTicket(body.ticket, spaceId, body.nonce)
+    await dir.space(spaceId).acceptInvite({
+      codeHash: await hashSecret(id(c.params[1])),
+      member: body.member,
+      device: body.device,
+      proof: body.proof,
+    })
+    return json({ spaceId })
+  })
+
+  route('POST', '/s/:id/join', 'none', async (c) => {
+    const spaceId = id(c.params[0])
+    const body = await c.body(JoinDmRequest)
+    await checkTicket(body.ticket, spaceId, body.nonce)
+    await dir.space(spaceId).joinDm({
+      joinSecretHash: await hashSecret(body.joinSecret),
+      member: body.member,
+      device: body.device,
+      proof: body.proof,
+    })
+    return json({ spaceId })
+  })
+
+  // ---------- Spaces: members ----------
+
+  route('GET', '/s/:id', 'member', async (c) => json(await space(c).snapshot(who(c))))
+
+  route('PATCH', '/s/:id', 'member', async (c) => {
+    const body = await c.body(RenameSpaceRequest)
+    await space(c).rename({ ...who(c), name: body.name })
+    return json({ ok: true })
+  })
+
+  route('DELETE', '/s/:id', 'member', async (c) => {
+    await space(c).destroy(who(c))
+    return json({ ok: true })
+  })
+
+  route('POST', '/s/:id/leave', 'member', async (c) => {
+    await space(c).leave(who(c))
+    return json({ ok: true })
+  })
+
+  route('DELETE', '/s/:id/devices/:id', 'member', async (c) => {
+    await space(c).removeDevice({ ...who(c), target: id(c.params[1]) })
+    return json({ ok: true })
+  })
+
+  route('PUT', '/s/:id/profile', 'member', async (c) => {
+    const body = await c.body(ProfileRequest)
+    await space(c).setProfile({ ...who(c), profile: body.profile })
+    return json({ ok: true })
+  })
+
+  route('PUT', '/s/:id/secret', 'member', async (c) => {
+    const body = await c.body(RotateSecretRequest)
+    await space(c).rotateSecret({ ...who(c), secretHash: body.secretHash })
+    return json({ ok: true })
+  })
+
+  route('PATCH', '/s/:id/members/:id', 'member', async (c) => {
+    const body = await c.body(SetRoleRequest)
+    await space(c).setRole({ ...who(c), targetId: id(c.params[1]), role: body.role })
+    return json({ ok: true })
+  })
+
+  route('DELETE', '/s/:id/members/:id', 'member', async (c) => {
+    await space(c).kick({ ...who(c), targetId: id(c.params[1]) })
+    return json({ ok: true })
+  })
+
+  route('POST', '/s/:id/invites', 'member', async (c) => {
+    const body = await c.body(CreateInviteRequest)
+    return json(await space(c).createInvite({ ...who(c), ...body }))
+  })
+
+  route('POST', '/s/:id/channels', 'member', async (c) => {
+    const body = await c.body(CreateChannelRequest)
+    await space(c).createChannel({
+      ...who(c),
+      channelId: body.id,
+      kind: body.kind,
+      name: body.name,
+    })
+    return json({ channelId: body.id })
+  })
+
+  route('PATCH', '/s/:id/channels/:id', 'member', async (c) => {
+    const body = await c.body(RenameChannelRequest)
+    await space(c).renameChannel({ ...who(c), channelId: id(c.params[1]), name: body.name })
+    return json({ ok: true })
+  })
+
+  route('DELETE', '/s/:id/channels/:id', 'member', async (c) => {
+    await space(c).deleteChannel({ ...who(c), channelId: id(c.params[1]) })
+    return json({ ok: true })
+  })
+
+  route('POST', '/s/:id/mailbox', 'member', async (c) => {
+    const body = await c.body(MailboxPostRequest)
+    await space(c).postMailbox({ ...who(c), to: body.to, data: body.data })
+    return json({ ok: true })
+  })
+
+  route('GET', '/s/:id/mailbox', 'member', async (c) => json(await space(c).listMailbox(who(c))))
+
+  route('DELETE', '/s/:id/mailbox/:n', 'member', async (c) => {
+    await space(c).deleteMailbox({ ...who(c), id: seqParam(c.params[1]) })
+    return json({ ok: true })
+  })
+
+  // ---------- Spaces: MLS group ----------
+
+  route('POST', '/s/:id/key-packages', 'member', async (c) => {
+    const body = await c.body(KeyPackageUpload)
+    return json(
+      await space(c).uploadKeyPackages({
+        ...who(c),
+        keyPackages: body.keyPackages,
+        replace: body.replace === true,
+      }),
+    )
+  })
+
+  route('GET', '/s/:id/key-packages', 'member', async (c) =>
+    json(await space(c).keyPackageCounts(who(c))),
+  )
+
+  route('GET', '/s/:id/welcomes', 'member', async (c) => json(await space(c).listWelcomes(who(c))))
+
+  route('DELETE', '/s/:id/welcomes/:n', 'member', async (c) => {
+    await space(c).deleteWelcome({ ...who(c), id: seqParam(c.params[1]) })
+    return json({ ok: true })
+  })
+
+  route('GET', '/s/:id/handshake', 'member', async (c) =>
+    json(await space(c).handshake({ ...who(c), after: optionalInt(c.url, 'after') ?? 0 })),
+  )
+
+  route('POST', '/s/:id/init', 'member', async (c) => {
+    const body = await c.body(InitGroupRequest)
+    return json(await space(c).initGroup({ ...who(c), ...body }))
+  })
+
+  route('POST', '/s/:id/sync', 'member', async (c) => json(await space(c).sync(who(c))))
+
+  route('POST', '/s/:id/commit', 'member', async (c) => {
+    const body = await c.body(CommitRequest)
+    return json(await space(c).commit({ ...who(c), ...body }))
+  })
+
+  route('POST', '/s/:id/reset', 'member', async (c) => {
+    const body = await c.body(ResetGroupRequest)
+    return json(await space(c).resetGroup({ ...who(c), ciphersuite: body.ciphersuite }))
+  })
+
+  route('POST', '/s/:id/rejoin', 'member', async (c) => json(await space(c).rejoin(who(c))))
+
+  // ---------- Channels ----------
+
+  /** Checks membership with the space before a channel actor is involved. */
+  async function channel(c: HandlerContext, keyIndex?: number) {
+    const channelId = id(c.params[1])
+    const access = await space(c).authorizeChannel({ ...who(c), channelId, keyIndex })
+    return {
+      actor: dir.channel(channelId),
+      caller: { spaceId: c.member.spaceId, ...who(c) },
+      role: access.role,
+    }
+  }
+
+  route('GET', '/s/:id/c/:id/messages', 'member', async (c) => {
+    const ch = await channel(c)
+    return json(
+      await ch.actor.list({
+        ...ch.caller,
+        before: optionalInt(c.url, 'before'),
+        after: optionalInt(c.url, 'after'),
+        limit: optionalInt(c.url, 'limit') ?? 50,
+      }),
+    )
+  })
+
+  route('POST', '/s/:id/c/:id/messages', 'member', async (c) => {
+    const body = await c.body(SendMessageRequest)
+    const ch = await channel(c, body.keyIndex)
+    return json(await ch.actor.send({ ...ch.caller, ...body }))
+  })
+
+  route('PUT', '/s/:id/c/:id/messages/:seq', 'member', async (c) => {
+    const body = await c.body(EditMessageRequest)
+    const ch = await channel(c, body.keyIndex)
+    await ch.actor.edit({ ...ch.caller, seq: seqParam(c.params[2]), ...body })
+    return json({ ok: true })
+  })
+
+  route('DELETE', '/s/:id/c/:id/messages/:seq', 'member', async (c) => {
+    const ch = await channel(c)
+    await ch.actor.deleteMessage({ ...ch.caller, seq: seqParam(c.params[2]), role: ch.role })
+    return json({ ok: true })
+  })
 
   // ---------- Calls ----------
 
-  route('POST', '/calls/:id/join', true, async (c) =>
-    json(await dir.channel(id(c.params[0])).callJoin(who(c))),
-  )
+  route('POST', '/s/:id/c/:id/call/join', 'member', async (c) => {
+    const ch = await channel(c)
+    return json(await ch.actor.callJoin(ch.caller))
+  })
 
-  route('POST', '/calls/:id/push', true, async (c) => {
+  route('POST', '/s/:id/c/:id/call/push', 'member', async (c) => {
     const body = await c.body(PushTracksRequest)
-    return json(await dir.channel(id(c.params[0])).callPush({ ...who(c), ...body }))
+    const ch = await channel(c)
+    return json(await ch.actor.callPush({ ...ch.caller, ...body }))
   })
 
-  route('POST', '/calls/:id/pull', true, async (c) => {
+  route('POST', '/s/:id/c/:id/call/pull', 'member', async (c) => {
     const body = await c.body(PullTracksRequest)
-    return json(await dir.channel(id(c.params[0])).callPull({ ...who(c), ...body }))
+    const ch = await channel(c)
+    return json(await ch.actor.callPull({ ...ch.caller, ...body }))
   })
 
-  route('POST', '/calls/:id/renegotiate', true, async (c) => {
+  route('POST', '/s/:id/c/:id/call/renegotiate', 'member', async (c) => {
     const body = await c.body(RenegotiateRequest)
-    await dir.channel(id(c.params[0])).callRenegotiate({ ...who(c), sdp: body.sdp })
+    const ch = await channel(c)
+    await ch.actor.callRenegotiate({ ...ch.caller, sdp: body.sdp })
     return json({ ok: true })
   })
 
-  route('POST', '/calls/:id/close', true, async (c) => {
+  route('POST', '/s/:id/c/:id/call/close', 'member', async (c) => {
     const body = await c.body(CloseTracksRequest)
-    return json(await dir.channel(id(c.params[0])).callClose({ ...who(c), ...body }))
+    const ch = await channel(c)
+    return json(await ch.actor.callClose({ ...ch.caller, ...body }))
   })
 
-  route('POST', '/calls/:id/state', true, async (c) => {
+  route('POST', '/s/:id/c/:id/call/state', 'member', async (c) => {
     const body = await c.body(CallStateRequest)
-    await dir.channel(id(c.params[0])).callUpdate({ ...who(c), ...body })
+    const ch = await channel(c)
+    await ch.actor.callUpdate({ ...ch.caller, ...body })
     return json({ ok: true })
   })
 
-  route('POST', '/calls/:id/heartbeat', true, async (c) =>
-    json(await dir.channel(id(c.params[0])).callHeartbeat(who(c))),
-  )
+  route('POST', '/s/:id/c/:id/call/heartbeat', 'member', async (c) => {
+    const ch = await channel(c)
+    return json(await ch.actor.callHeartbeat(ch.caller))
+  })
 
-  route('POST', '/calls/:id/leave', true, async (c) => {
-    await dir.channel(id(c.params[0])).callLeave(who(c))
+  route('POST', '/s/:id/c/:id/call/leave', 'member', async (c) => {
+    const ch = await channel(c)
+    await ch.actor.callLeave(ch.caller)
     return json({ ok: true })
   })
 
@@ -652,6 +807,9 @@ export function createApi(deps: ApiDeps) {
     if (request.headers.get('Origin') !== origin) fail(ErrorCode.forbidden)
   }
 
+  const noSession: Session = { accountId: '', deviceId: '', sessionId: '', credentialId: '' }
+  const noMember: Member = { spaceId: '', memberId: '', mdid: '' }
+
   async function handle(request: Request, ctx: RequestContext): Promise<Response> {
     try {
       const url = new URL(request.url)
@@ -661,21 +819,40 @@ export function createApi(deps: ApiDeps) {
         const match = r.pattern.exec(url.pathname)
         if (!match) continue
         checkOrigin(request, origin)
-        let identity: Identity
-        if (r.auth) {
-          identity = await authenticate(request)
+        const params = match.slice(1)
+        let session = noSession
+        let member = noMember
+        let secretLimit: string | null = null
+        if (r.auth === 'session') {
+          session = await authenticateSession(request)
+        } else if (r.auth === 'member') {
+          member = await verifyMemberToken(bearer(request), id(params[0]))
+        } else if (r.auth === 'secret') {
+          secretLimit = await networkKey(ctx)
+          if (!(await dir.limiter(secretLimit).check({ key: secretLimit }))) {
+            fail(ErrorCode.rateLimited)
+          }
         } else {
           await limitAnonymous(ctx)
-          identity = { userId: '', deviceId: '', sessionId: '', displayName: '' }
         }
-        return await r.handler({
-          request,
-          params: match.slice(1),
-          identity,
-          origin,
-          rpId,
-          body: (schema) => readBody(request, schema),
-        })
+        try {
+          return await r.handler({
+            request,
+            url,
+            params,
+            session,
+            member,
+            origin,
+            rpId,
+            body: (schema) => readBody(request, schema),
+          })
+        } catch (err) {
+          const code = toApiError(err).code
+          if (secretLimit && (code === ErrorCode.unauthorized || code === ErrorCode.notFound)) {
+            await dir.limiter(secretLimit).take({ key: secretLimit })
+          }
+          throw err
+        }
       }
       return errorResponse(new ApiError(ErrorCode.notFound))
     } catch (err) {
@@ -694,16 +871,29 @@ export function createApi(deps: ApiDeps) {
       const { origin } = originOf(request)
       if (request.headers.get('Origin') !== origin) fail(ErrorCode.forbidden)
       if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') fail(ErrorCode.badRequest)
-      const identity = await authenticate(request)
-      if (url.pathname === `${API_PREFIX}/ws/user`) {
-        return { ok: true, kind: 'user', id: identity.userId, identity }
+      if (url.pathname === `${ACCOUNT_PREFIX}/ws`) {
+        const session = await authenticateSession(request)
+        return {
+          ok: true,
+          kind: 'account',
+          id: session.accountId,
+          attachment: { subject: session.accountId, device: session.deviceId },
+        }
       }
-      const match = new RegExp(`^${API_PREFIX}/ws/guild/([^/]+)$`).exec(url.pathname)
+      const match = new RegExp(`^${API_PREFIX}/s/([^/]+)/ws$`).exec(url.pathname)
       if (match) {
-        const guildId = id(match[1])
-        const role = await dir.guild(guildId).roleOf({ userId: identity.userId })
-        if (!role) fail(ErrorCode.forbidden)
-        return { ok: true, kind: 'guild', id: guildId, identity }
+        const spaceId = id(match[1])
+        const member = await verifyMemberToken(url.searchParams.get('token'), spaceId)
+        const allowed = await dir
+          .space(spaceId)
+          .canConnect({ memberId: member.memberId, mdid: member.mdid })
+        if (!allowed) fail(ErrorCode.forbidden)
+        return {
+          ok: true,
+          kind: 'space',
+          id: spaceId,
+          attachment: { subject: member.memberId, device: member.mdid },
+        }
       }
       fail(ErrorCode.notFound)
     } catch (err) {
@@ -711,7 +901,12 @@ export function createApi(deps: ApiDeps) {
     }
   }
 
-  return { handle, authorizeSocket }
+  /** True for paths that `authorizeSocket` handles. */
+  function isSocketPath(pathname: string): boolean {
+    return pathname === `${ACCOUNT_PREFIX}/ws` || /^\/api\/v\d+\/s\/[^/]+\/ws$/.test(pathname)
+  }
+
+  return { handle, authorizeSocket, isSocketPath }
 }
 
 export type Api = ReturnType<typeof createApi>

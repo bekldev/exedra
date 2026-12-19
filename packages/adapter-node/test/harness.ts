@@ -1,5 +1,5 @@
 import WebSocket from 'ws'
-import type { ServerEvent } from '@exedra/protocol'
+import type { ServerEvent } from '@exedra/core'
 import type { Harness, TestSocket } from '@exedra/core/testing'
 
 /** Wraps a `ws` client so tests can wait for specific events. */
@@ -44,6 +44,7 @@ export function httpHarness(origin: string, ipHeader: string): Harness {
     async fetch(path, init) {
       const headers: Record<string, string> = { Origin: init.origin ?? origin, [ipHeader]: init.ip }
       if (init.cookie) headers.Cookie = init.cookie
+      Object.assign(headers, init.headers ?? {})
       if (init.body !== undefined) headers['Content-Type'] = 'application/json'
       return fetch(origin + path, {
         method: init.method ?? 'GET',

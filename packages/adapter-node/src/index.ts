@@ -14,6 +14,7 @@ import {
   type MediaProvider,
   type PasskeyVerifier,
   type SocketAttachment,
+  type ServerEvent,
   type SocketHub,
   type SqlStorage,
   type SqlValue,
@@ -22,7 +23,7 @@ import {
   invokeActor,
   unwrapRpc,
 } from '@exedra/core'
-import { type ServerEvent, randomId } from '@exedra/protocol'
+import { randomId } from '@exedra/protocol'
 
 class NodeSql implements SqlStorage {
   private depth = 0
@@ -204,8 +205,8 @@ export function createNodeApp(options: NodeAppOptions) {
   }
 
   const directory: Directory = {
-    user: (id) => proxy('user', id),
-    guild: (id) => proxy('guild', id),
+    account: (id) => proxy('account', id),
+    space: (id) => proxy('space', id),
     channel: (id) => proxy('channel', id),
     usage: () => proxy('usage', 'global'),
     limiter: (key) => proxy('limiter', key),
@@ -266,7 +267,7 @@ export function createNodeApp(options: NodeAppOptions) {
     let size = 0
     for await (const chunk of req) {
       size += (chunk as Buffer).length
-      if (size > 3 * 1024 * 1024) return new Response('Payload too large', { status: 413 })
+      if (size > 5 * 1024 * 1024) return new Response('Payload too large', { status: 413 })
       chunks.push(chunk as Buffer)
     }
     const request = toRequest(req, Buffer.concat(chunks))
@@ -315,15 +316,11 @@ export function createNodeApp(options: NodeAppOptions) {
         }
         wss.handleUpgrade(req, socket, head, (ws) => {
           const inst = instance(target.kind, target.id)
-          const attachment: SocketAttachment = {
-            connId: randomId(),
-            userId: target.identity.userId,
-            deviceId: target.identity.deviceId,
-          }
+          const attachment: SocketAttachment = { connId: randomId(), ...target.attachment }
           inst.sockets.sockets.set(attachment.connId, { ws, attachment })
           ws.send(
             JSON.stringify({
-              v: 1,
+              v: 2,
               type: 'hello',
               connId: attachment.connId,
             } satisfies ServerEvent),

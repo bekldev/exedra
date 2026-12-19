@@ -1,4 +1,4 @@
-import type { ServerEvent } from '@exedra/protocol'
+import type { AccountEvent, SpaceEvent } from '@exedra/protocol'
 
 /** Values that can be bound to or read from SQL. Binary data is always a Uint8Array. */
 export type SqlValue = string | number | null | Uint8Array
@@ -13,11 +13,17 @@ export interface SqlStorage {
   deleteAll(): Promise<void>
 }
 
+/**
+ * Who a WebSocket belongs to. On the account actor: the account and device id. On a space
+ * actor: the member id and the device pseudonym (mdid).
+ */
 export interface SocketAttachment {
   connId: string
-  userId: string
-  deviceId: string
+  subject: string
+  device: string
 }
+
+export type ServerEvent = AccountEvent | SpaceEvent
 
 /** WebSockets connected to one actor. */
 export interface SocketHub {

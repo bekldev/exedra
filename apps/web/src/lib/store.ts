@@ -1,34 +1,96 @@
 import { useSyncExternalStore } from 'react'
-import type { CallParticipant, GuildSnapshot, MeResponse } from '@exedra/protocol'
+import type { CallParticipant, ChannelKind, Role, SpaceKind } from '@exedra/protocol'
 
 export interface ChatMessage {
   seq: number
-  senderUserId: string
-  senderDeviceId: string
+  msgId: string
+  memberId: string
+  mdid: string
   ts: number
   body: string
+  rev: number
   edited: boolean
+  /** The space key for this message has not reached this device yet. */
+  pending?: boolean
   undecryptable?: boolean
+  /** Decrypted, but the signature did not match a certified device of the author. */
+  unverified?: boolean
 }
 
-export type ChannelStatus = 'syncing' | 'ready' | 'waiting' | 'error'
+export interface MemberView {
+  memberId: string
+  role: Role
+  name: string | null
+  signingKey: string
+  left: boolean
+  deviceCount: number
+}
+
+export interface ChannelView {
+  id: string
+  kind: ChannelKind
+  name: string | null
+  position: number
+}
+
+export interface SpaceView {
+  spaceId: string
+  kind: SpaceKind
+  name: string | null
+  myMemberId: string
+  myRole: Role
+  members: MemberView[]
+  channels: ChannelView[]
+  /** Direct messages: who the other person is in the guild the invite came through. */
+  peer: { spaceId: string; memberId: string } | null
+  joinedAt: number
+}
+
+/**
+ * ready: this device holds the current space key. waiting: someone in the space still has to
+ * hand it over. syncing: first load. error: the space could not be loaded.
+ */
+export type SpaceStatus = 'syncing' | 'ready' | 'waiting' | 'error'
+
+export interface DeviceView {
+  id: string
+  label: string
+  createdAt: number
+  lastSeenDay: number
+  current: boolean
+}
+
+export interface AccountView {
+  accountId: string
+  deviceId: string
+  displayName: string
+  devices: DeviceView[]
+  /** The passkey of this session can unlock the account key on any device. */
+  passkeyUnlock: boolean
+}
 
 export type Route =
   | { name: 'home' }
-  | { name: 'guild'; guildId: string; channelId: string | null }
-  | { name: 'dm'; channelId: string }
+  | { name: 'guild'; spaceId: string; channelId: string | null }
+  | { name: 'dm'; spaceId: string }
   | { name: 'settings' }
-  | { name: 'invite'; guildId: string; code: string }
-  | { name: 'link'; userId: string; linkId: string; secret: string }
+  | { name: 'invite'; spaceId: string; secret: string }
+  | { name: 'link'; accountId: string; linkId: string; secret: string }
 
 export interface AppState {
-  phase: 'loading' | 'signedOut' | 'starting' | 'ready'
-  me: MeResponse | null
-  guilds: Record<string, GuildSnapshot>
+  /** locked: signed in, but this device does not hold the account key yet. */
+  phase: 'loading' | 'signedOut' | 'locked' | 'starting' | 'ready'
+  account: AccountView | null
+  spaces: Record<string, SpaceView>
+  status: Record<string, SpaceStatus>
   messages: Record<string, ChatMessage[]>
-  status: Record<string, ChannelStatus>
+  /** Whether older messages exist on the server for a channel. */
+  more: Record<string, boolean>
   unread: Record<string, number>
+  /** Confirmed safety codes, keyed by `spaceId:memberId`. */
   verified: Record<string, { fingerprint: string; at: number }>
+  /** Current safety code fingerprints, keyed by `spaceId:memberId`. */
+  safety: Record<string, string>
   calls: Record<string, CallParticipant[]>
   online: boolean
   route: Route
@@ -67,20 +129,20 @@ export function parseRoute(hash: string): Route {
   switch (parts[0]) {
     case 'g':
       if (ok(parts[1]))
-        return { name: 'guild', guildId: parts[1]!, channelId: ok(parts[2]) ? parts[2]! : null }
+        return { name: 'guild', spaceId: parts[1]!, channelId: ok(parts[2]) ? parts[2]! : null }
       break
     case 'dm':
-      if (ok(parts[1])) return { name: 'dm', channelId: parts[1]! }
+      if (ok(parts[1])) return { name: 'dm', spaceId: parts[1]! }
       break
     case 'settings':
       return { name: 'settings' }
     case 'invite':
       if (ok(parts[1]) && ok(parts[2]))
-        return { name: 'invite', guildId: parts[1]!, code: parts[2]! }
+        return { name: 'invite', spaceId: parts[1]!, secret: parts[2]! }
       break
     case 'link':
       if (ok(parts[1]) && ok(parts[2]) && ok(parts[3])) {
-        return { name: 'link', userId: parts[1]!, linkId: parts[2]!, secret: parts[3]! }
+        return { name: 'link', accountId: parts[1]!, linkId: parts[2]!, secret: parts[3]! }
       }
       break
   }
@@ -92,27 +154,33 @@ export function routeHash(route: Route): string {
     case 'home':
       return '#/'
     case 'guild':
-      return route.channelId ? `#/g/${route.guildId}/${route.channelId}` : `#/g/${route.guildId}`
+      return route.channelId ? `#/g/${route.spaceId}/${route.channelId}` : `#/g/${route.spaceId}`
     case 'dm':
-      return `#/dm/${route.channelId}`
+      return `#/dm/${route.spaceId}`
     case 'settings':
       return '#/settings'
     case 'invite':
-      return `#/invite/${route.guildId}/${route.code}`
+      return `#/invite/${route.spaceId}/${route.secret}`
     case 'link':
-      return `#/link/${route.userId}/${route.linkId}/${route.secret}`
+      return `#/link/${route.accountId}/${route.linkId}/${route.secret}`
   }
 }
 
-export const store = new Store<AppState>({
-  phase: 'loading',
-  me: null,
-  guilds: {},
-  messages: {},
+export const emptyState = {
+  account: null,
+  spaces: {},
   status: {},
+  messages: {},
+  more: {},
   unread: {},
   verified: {},
+  safety: {},
   calls: {},
+} satisfies Partial<AppState>
+
+export const store = new Store<AppState>({
+  phase: 'loading',
+  ...emptyState,
   online: true,
   route: parseRoute(location.hash),
   notice: null,

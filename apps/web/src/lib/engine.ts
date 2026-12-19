@@ -1,240 +1,406 @@
 import {
-  type AppPayload,
-  type ChannelEvent,
-  type ChannelState,
-  type GuildSnapshot,
-  type MeResponse,
-  type MessagesPage,
-  type ServerEvent,
-  type StoredMessage,
-  type SyncResponse,
-  type WelcomeItem,
-  CIPHERSUITES,
-  LIMITS,
-  decodePayload,
-  encodePayload,
+  type AccountEvent,
+  type AccountResponse,
+  DEFAULT_CIPHERSUITE,
+  type DmInvite,
+  type InvitePreview,
+  type KeyringSpace,
+  type LinkCreated,
+  type SpaceKind,
   fromBase64Url,
-  toBase64Url,
+  randomId,
 } from '@exedra/protocol'
 import {
-  type DeviceKeys,
-  type GroupHandle,
   type SafetyCode,
-  type StoredKeyPackage,
-  commitMembershipChanges,
-  createChannelGroup,
-  createDeviceKeys,
-  createKeyPackages,
-  decodeGroup,
-  encodeGroup,
-  encryptApplication,
-  exportCallKey,
-  groupEpoch,
-  groupIdFor,
-  joinFromWelcome,
-  processIncoming,
-  safetyCodeFromGroup,
+  buildLinkUrl,
+  createLinkSecret,
+  createSpaceGroup,
+  createSpaceKey,
+  hashSecret,
+  inviteParts,
+  inviteProofKey,
+  joinProof,
+  linkControlCode,
+  linkProof,
+  openInvitePreview,
+  randomKey,
+  sealChannelName,
+  sealLinkTransfer,
+  sealMailbox,
+  sealProfile,
+  sealSpaceName,
+  spaceTicketCommitment,
 } from '@exedra/crypto'
-import { api, isApiError } from './api.ts'
+import { api, isApiError, spaceRequest } from './api.ts'
 import type { SecureStore } from './db.ts'
-import { type ChatMessage, store } from './store.ts'
+import { Keyring } from './keyring.ts'
+import { NotReadyError, SpaceClient, type SpaceHost, prepareMembership } from './space.ts'
 import { SocketManager } from './socket.ts'
+import { type ChatMessage, navigate, store } from './store.ts'
 
-const KEY_PACKAGE_TARGET = 6
-const KEY_PACKAGE_BATCH = 8
-const HISTORY_WINDOW = 200
-
-interface LocalGroup {
-  generation: number
-  cursor: number
-  group: GroupHandle
-}
-
-interface StoredGroup {
-  generation: number
-  cursor: number
-  state: Uint8Array
-}
-
-class Queue {
-  private tail: Promise<unknown> = Promise.resolve()
-  run<T>(task: () => Promise<T>): Promise<T> {
-    const next = this.tail.then(task, task)
-    this.tail = next.catch(() => undefined)
-    return next
-  }
-}
-
-const pad = (seq: number) => String(seq).padStart(12, '0')
+/** How long a new keyring slot may point at a membership the server does not know yet. */
+const JOIN_GRACE_MS = 10 * 60_000
+const RETRY_MS = 5_000
 
 /**
- * Client side of Exedra: keeps the device keys, one MLS group per channel and the decrypted
- * history. All plaintext stays in this browser, encrypted at rest by SecureStore.
+ * Client side of Exedra: holds the account key, the keyring and one SpaceClient per space. All
+ * plaintext stays in this browser.
  */
-export class Engine {
-  private readonly queues = new Map<string, Queue>()
-  private readonly groups = new Map<string, LocalGroup>()
-  private readonly keyPackages = new Map<string, StoredKeyPackage>()
-  private readonly channelGuild = new Map<string, string | null>()
-  private sockets: SocketManager | null = null
-  private activeChannel: string | null = null
-  private stopped = false
-  private readonly epochListeners = new Set<(channelId: string) => void>()
-
+export class Engine implements SpaceHost {
   readonly db: SecureStore
-  readonly device: DeviceKeys
-  me: MeResponse
+  readonly keyring: Keyring
+  readonly accountId: string
+  readonly deviceId: string
+  private readonly accountKey: Uint8Array
+  private readonly clients = new Map<string, SpaceClient>()
+  private readonly epochListeners = new Set<(spaceId: string) => void>()
+  private readonly mailboxRunning = new Set<string>()
+  /** Spaces this device is creating or joining right now; their keyring slot exists before the server knows them. */
+  private readonly joining = new Set<string>()
+  private readonly retries = new Map<string, ReturnType<typeof setTimeout>>()
+  private sockets: SocketManager | null = null
+  private active: { spaceId: string; channelId: string } | null = null
+  private keyringReload: Promise<void> | null = null
+  private wasOffline = false
+  private stopped = false
 
-  private constructor(db: SecureStore, device: DeviceKeys, me: MeResponse) {
+  private constructor(
+    db: SecureStore,
+    keyring: Keyring,
+    accountKey: Uint8Array,
+    account: AccountResponse,
+  ) {
     this.db = db
-    this.device = device
-    this.me = me
+    this.keyring = keyring
+    this.accountKey = accountKey
+    this.accountId = account.accountId
+    this.deviceId = account.deviceId
   }
 
-  /** Opens local state for the signed-in device, creating device keys on first use. */
-  static async start(db: SecureStore, me: MeResponse): Promise<Engine> {
-    let device = await db.get<DeviceKeys>('device')
-    if (device && (device.userId !== me.userId || device.deviceId !== me.deviceId)) {
-      await db.deletePrefix('')
-      device = null
+  static async start(
+    db: SecureStore,
+    accountKey: Uint8Array,
+    account: AccountResponse,
+  ): Promise<Engine> {
+    const keyring = await Keyring.load(accountKey)
+    const engine = new Engine(db, keyring, accountKey, account)
+    try {
+      keyring.getRoot()
+    } catch {
+      // Every account gets a root item at sign-up; recreate it if it was lost.
+      await keyring.updateRoot(() => ({
+        v: 2,
+        t: 'root',
+        displayName: 'Exedra',
+        seed: randomKey(),
+        verified: {},
+      }))
     }
-    if (!device) {
-      device = await createDeviceKeys(me.userId, me.deviceId)
-      await db.put('device', device)
-    }
-    const engine = new Engine(db, device, me)
-    for (const kp of await db.list<StoredKeyPackage>('kp:')) engine.keyPackages.set(kp.ref, kp)
-    const verified: Record<string, { fingerprint: string; at: number }> = {}
-    for (const v of await db.list<{ userId: string; fingerprint: string; at: number }>(
-      'verified:',
-    )) {
-      verified[v.userId] = { fingerprint: v.fingerprint, at: v.at }
-    }
-    store.set({ me, verified })
-    await engine.ensureKeyPackages()
-    await engine.refreshAll()
+    store.set({ verified: keyring.getRoot().verified })
+    await engine.refreshAccount(account)
+    for (const item of keyring.listSpaces()) await engine.addClient(item.spaceId)
+    keyring.onChange(() => void engine.onKeyringChange())
     engine.connect()
-    void engine.syncEverything()
+    void engine.syncAll()
     return engine
   }
 
   stop(): void {
     this.stopped = true
+    for (const timer of this.retries.values()) clearTimeout(timer)
+    this.retries.clear()
     this.sockets?.close()
+    for (const c of this.clients.values()) c.stop()
   }
 
-  private queue(channelId: string): Queue {
-    let q = this.queues.get(channelId)
-    if (!q) {
-      q = new Queue()
-      this.queues.set(channelId, q)
+  // ---------- SpaceHost ----------
+
+  seed(): string {
+    return this.keyring.getRoot().seed
+  }
+
+  displayName(): string {
+    return this.keyring.getRoot().displayName
+  }
+
+  activeChannel(): string | null {
+    return this.active?.channelId ?? null
+  }
+
+  removed(spaceId: string): void {
+    void this.forgetSpace(spaceId, true)
+  }
+
+  epochChanged(spaceId: string): void {
+    this.epochListeners.forEach((l) => l(spaceId))
+  }
+
+  mailbox(spaceId: string): void {
+    void this.processMailbox(spaceId)
+  }
+
+  // ---------- Account ----------
+
+  async refreshAccount(account?: AccountResponse): Promise<void> {
+    const acc = account ?? (await api.get<AccountResponse>(''))
+    const devices = []
+    for (const d of acc.devices) {
+      const label = d.label ? await this.keyring.keys.openLabel(d.label).catch(() => '') : ''
+      devices.push({
+        id: d.id,
+        label,
+        createdAt: d.createdAt,
+        lastSeenDay: d.lastSeenDay,
+        current: d.id === acc.deviceId,
+      })
     }
-    return q
+    store.set({
+      account: {
+        accountId: acc.accountId,
+        deviceId: acc.deviceId,
+        displayName: this.displayName(),
+        devices,
+        passkeyUnlock: acc.wrappedKey !== null,
+      },
+    })
   }
 
-  private setStatus(channelId: string, status: 'syncing' | 'ready' | 'waiting' | 'error'): void {
-    store.set((s) => ({ status: { ...s.status, [channelId]: status } }))
+  async setDisplayName(name: string): Promise<void> {
+    await this.keyring.updateRoot((root) => ({ ...root, displayName: name }))
+    store.set((s) => ({ account: s.account ? { ...s.account, displayName: name } : null }))
+    for (const client of this.clients.values()) {
+      await client.setProfile(name).catch(() => undefined)
+      void client.refresh().catch(() => undefined)
+    }
   }
 
-  // ---------- Account state ----------
-
-  async refreshMe(): Promise<void> {
-    this.me = await api.get<MeResponse>('/me')
-    store.set({ me: this.me })
-    for (const dm of this.me.dms) this.channelGuild.set(dm.channelId, null)
-  }
-
-  async refreshGuild(guildId: string): Promise<GuildSnapshot | null> {
-    try {
-      const snap = await api.get<GuildSnapshot>(`/guilds/${guildId}`)
-      for (const c of snap.channels) this.channelGuild.set(c.id, guildId)
-      store.set((s) => ({
-        guilds: { ...s.guilds, [guildId]: snap },
-        calls: { ...s.calls, ...snap.calls },
-      }))
-      return snap
-    } catch (err) {
-      if (isApiError(err, 'not_found') || isApiError(err, 'forbidden')) {
-        store.set((s) => {
-          return {
-            guilds: Object.fromEntries(Object.entries(s.guilds).filter(([k]) => k !== guildId)),
-          }
-        })
-        return null
+  /** Removes another device and locks it out of every space this account belongs to. */
+  async removeDevice(deviceId: string): Promise<void> {
+    await api.del(`/devices/${deviceId}`)
+    for (const client of this.clients.values()) {
+      try {
+        await client.removeAccountDevice(deviceId)
+        await client.rotateSecret()
+        void client.sync()
+      } catch {
+        // The space may be gone; the next sync sorts it out.
       }
-      throw err
+    }
+    await this.refreshAccount()
+  }
+
+  /** Creates a one-time link that hands the account key to a new device. */
+  async createLink(): Promise<{ url: string; code: string; expiresAt: number }> {
+    const secret = createLinkSecret()
+    const transfer = await sealLinkTransfer(secret, this.accountId, this.accountKey)
+    const res = await api.post<LinkCreated>('/links', {
+      proofHash: hashSecret(linkProof(secret)),
+      transfer,
+    })
+    const url = buildLinkUrl(location.origin, {
+      accountId: this.accountId,
+      linkId: res.linkId,
+      secret,
+    })
+    return { url, code: linkControlCode(secret), expiresAt: res.expiresAt }
+  }
+
+  async deleteAccount(): Promise<void> {
+    for (const client of this.clients.values()) {
+      await client.call('POST', '/leave').catch(() => undefined)
+    }
+    await api.del('')
+    await this.wipeLocal()
+  }
+
+  async wipeLocal(): Promise<void> {
+    this.stop()
+    await this.db.wipe()
+  }
+
+  // ---------- Keyring and spaces ----------
+
+  private async addClient(spaceId: string, prepared?: SpaceClient): Promise<SpaceClient> {
+    const existing = this.clients.get(spaceId)
+    if (existing) return existing
+    const client = prepared ?? new SpaceClient(this, spaceId)
+    this.clients.set(spaceId, client)
+    if (!prepared) await client.start()
+    store.set((s) => ({ status: { ...s.status, [spaceId]: s.status[spaceId] ?? 'syncing' } }))
+    this.sockets?.setSpaces([...this.clients.keys()])
+    return client
+  }
+
+  space(spaceId: string): SpaceClient | null {
+    return this.clients.get(spaceId) ?? null
+  }
+
+  private async onKeyringChange(): Promise<void> {
+    if (this.stopped) return
+    const wanted = new Set(this.keyring.listSpaces().map((s) => s.spaceId))
+    for (const id of wanted) {
+      if (!this.clients.has(id) && !this.joining.has(id)) {
+        const client = await this.addClient(id)
+        void this.syncSpace(client)
+      }
+    }
+    for (const id of [...this.clients.keys()]) if (!wanted.has(id)) void this.forgetSpace(id, false)
+    const root = this.keyring.getRoot()
+    store.set((s) => ({
+      verified: root.verified,
+      account: s.account ? { ...s.account, displayName: root.displayName } : null,
+    }))
+    for (const client of this.clients.values()) {
+      void client.publish()
+      void client.redecryptPending()
     }
   }
 
-  async refreshAll(): Promise<void> {
-    await this.refreshMe()
-    await Promise.all(this.me.guilds.map((g) => this.refreshGuild(g.id)))
-    this.sockets?.setGuilds(this.me.guilds.map((g) => g.id))
+  private reloadKeyring(): Promise<void> {
+    this.keyringReload ??= this.keyring.reload().finally(() => {
+      this.keyringReload = null
+    })
+    return this.keyringReload
   }
 
-  private allChannelIds(): string[] {
-    const ids: string[] = this.me.dms.map((d) => d.channelId)
-    for (const g of Object.values(store.get().guilds)) for (const c of g.channels) ids.push(c.id)
-    return ids
+  private async syncSpace(client: SpaceClient): Promise<void> {
+    try {
+      await client.sync()
+      await this.processMailbox(client.spaceId)
+    } catch (err) {
+      if (isApiError(err, 'not_found')) {
+        await this.handleMissing(client)
+      } else if (
+        isApiError(err, 'unauthorized') ||
+        (err as { code?: string }).code === 'unauthorized'
+      ) {
+        await this.checkMembership(client)
+      } else {
+        store.set((s) => ({ status: { ...s.status, [client.spaceId]: 'error' } }))
+      }
+    }
   }
 
-  async syncEverything(): Promise<void> {
-    await this.processWelcomes()
-    for (const id of this.allChannelIds()) {
+  /** After a failed sign-in: the keyring may hold a newer secret, or the member was removed. */
+  private async checkMembership(client: SpaceClient): Promise<void> {
+    const before = client.item.secrets.join()
+    await this.reloadKeyring()
+    const item = this.keyring.getSpace(client.spaceId)
+    if (!item) return
+    if (item.secrets.join() !== before) {
+      void this.syncSpace(client)
+      return
+    }
+    await this.handleMissing(client)
+  }
+
+  /**
+   * The server does not know this membership. A slot saved a moment ago may belong to a join
+   * that is still running on this or another device, so it is retried for a while before it
+   * is forgotten.
+   */
+  private async handleMissing(client: SpaceClient): Promise<void> {
+    const item = this.keyring.getSpace(client.spaceId)
+    if (item && Date.now() - item.joinedAt < JOIN_GRACE_MS) {
+      this.retryLater(client)
+      return
+    }
+    await this.forgetSpace(client.spaceId, true)
+  }
+
+  private retryLater(client: SpaceClient): void {
+    const id = client.spaceId
+    if (this.retries.has(id)) return
+    store.set((s) => ({ status: { ...s.status, [id]: 'syncing' } }))
+    this.retries.set(
+      id,
+      setTimeout(() => {
+        this.retries.delete(id)
+        if (!this.stopped && this.clients.get(id) === client) void this.syncSpace(client)
+      }, RETRY_MS),
+    )
+  }
+
+  async syncAll(): Promise<void> {
+    for (const client of [...this.clients.values()]) {
       if (this.stopped) return
-      await this.syncChannel(id).catch(() => this.setStatus(id, 'error'))
+      await this.syncSpace(client)
+    }
+  }
+
+  /** Forgets a space on this device and, if asked, in the keyring for all devices. */
+  private async forgetSpace(spaceId: string, fromKeyring: boolean): Promise<void> {
+    const client = this.clients.get(spaceId)
+    client?.stop()
+    this.clients.delete(spaceId)
+    clearTimeout(this.retries.get(spaceId))
+    this.retries.delete(spaceId)
+    this.sockets?.setSpaces([...this.clients.keys()])
+    if (fromKeyring) await this.keyring.updateSpace(spaceId, () => null).catch(() => undefined)
+    await this.db.delete(`group:${spaceId}`)
+    await this.db.deletePrefix(`kp:${spaceId}:`)
+    await this.db.deletePrefix(`kplr:${spaceId}:`)
+    const route = store.get().route
+    store.set((s) => {
+      const view = s.spaces[spaceId]
+      const channels = new Set(view?.channels.map((c) => c.id) ?? [])
+      const without = <T>(r: Record<string, T>, keys: Set<string>) =>
+        Object.fromEntries(Object.entries(r).filter(([k]) => !keys.has(k)))
+      return {
+        spaces: without(s.spaces, new Set([spaceId])),
+        status: without(s.status, new Set([spaceId])),
+        messages: without(s.messages, channels),
+        unread: without(s.unread, channels),
+      }
+    })
+    if ((route.name === 'guild' || route.name === 'dm') && route.spaceId === spaceId) {
+      navigate({ name: 'home' })
     }
   }
 
   // ---------- Realtime ----------
 
-  private wasOffline = false
-
   private connect(): void {
     this.sockets = new SocketManager(
-      (event) => void this.onEvent(event).catch(() => undefined),
+      (event) => void this.onAccountEvent(event).catch(() => undefined),
       (online) => {
         store.set({ online })
-        if (online && this.wasOffline) void this.syncEverything()
+        if (online && this.wasOffline) void this.syncAll()
         this.wasOffline = !online
       },
+      {
+        token: async (spaceId) => {
+          const client = this.clients.get(spaceId)
+          if (!client) return null
+          try {
+            return await client.getToken()
+          } catch (err) {
+            if (isApiError(err, 'not_found')) void this.handleMissing(client)
+            throw err
+          }
+        },
+        onEvent: (spaceId, event) => {
+          void this.clients
+            .get(spaceId)
+            ?.onEvent(event)
+            .catch(() => undefined)
+        },
+        onClosed: (spaceId) => {
+          const client = this.clients.get(spaceId)
+          if (client) void this.syncSpace(client)
+        },
+      },
     )
-    this.sockets.setGuilds(this.me.guilds.map((g) => g.id))
+    this.sockets.setSpaces([...this.clients.keys()])
   }
 
-  private async onEvent(event: ServerEvent): Promise<void> {
+  private async onAccountEvent(event: AccountEvent): Promise<void> {
     switch (event.type) {
-      case 'welcome':
-        await this.processWelcomes()
-        break
       case 'account_changed':
-        await this.refreshMe()
-        for (const dm of this.me.dms) void this.syncChannel(dm.channelId)
+        await this.refreshAccount()
         break
-      case 'guild_changed': {
-        const before = new Set(this.me.guilds.map((g) => g.id))
-        if (!before.has(event.guildId)) await this.refreshMe()
-        this.sockets?.setGuilds(this.me.guilds.map((g) => g.id))
-        const snap = await this.refreshGuild(event.guildId)
-        if (snap) for (const c of snap.channels) void this.syncChannel(c.id)
-        break
-      }
-      case 'guild_removed':
-        await this.refreshMe()
-        this.sockets?.setGuilds(this.me.guilds.map((g) => g.id))
-        store.set((s) => {
-          return {
-            guilds: Object.fromEntries(
-              Object.entries(s.guilds).filter(([k]) => k !== event.guildId),
-            ),
-          }
-        })
-        break
-      case 'channel':
-        await this.onChannelEvent(event.channelId, event.event)
-        break
-      case 'call':
-        store.set((s) => ({ calls: { ...s.calls, [event.channelId]: event.participants } }))
+      case 'keyring_changed':
+        await this.reloadKeyring()
         break
       case 'session_revoked':
         location.reload()
@@ -244,495 +410,304 @@ export class Engine {
     }
   }
 
-  private async onChannelEvent(channelId: string, event: ChannelEvent): Promise<void> {
-    if (event.kind === 'deleted') {
-      await this.removeLocalMessage(channelId, event.seq)
-      return
-    }
-    if (event.kind === 'sync') {
-      await this.syncChannel(channelId)
-      return
-    }
-    const message = event.message
-    await this.queue(channelId).run(async () => {
-      const local = await this.loadGroup(channelId)
-      if (local && message.seq === local.cursor + 1 && message.generation === local.generation) {
-        if (!(await this.applyMessages(channelId, local, [message]))) return
-        await this.saveGroup(channelId, local)
-        await api.post(`/channels/${channelId}/ack`, { seq: local.cursor }).catch(() => undefined)
-      } else if (local) {
-        await this.catchUp(channelId)
-      }
-    })
-    if (message.kind === 'commit') this.epochListeners.forEach((l) => l(channelId))
+  setActiveChannel(spaceId: string | null, channelId: string | null): void {
+    this.active = spaceId && channelId ? { spaceId, channelId } : null
+    if (!spaceId || !channelId) return
+    store.set((s) => ({ unread: { ...s.unread, [channelId]: 0 } }))
+    const client = this.clients.get(spaceId)
+    if (client) void client.loadLatest(channelId).catch(() => undefined)
   }
 
-  setActiveChannel(channelId: string | null): void {
-    this.activeChannel = channelId
-    if (channelId) {
-      store.set((s) => ({ unread: { ...s.unread, [channelId]: 0 } }))
-      void this.loadHistory(channelId)
-      void this.syncChannel(channelId)
-    }
-  }
-
-  onEpochChange(listener: (channelId: string) => void): () => void {
+  onEpochChange(listener: (spaceId: string) => void): () => void {
     this.epochListeners.add(listener)
     return () => this.epochListeners.delete(listener)
   }
 
-  // ---------- Key packages and welcomes ----------
-
-  async ensureKeyPackages(): Promise<void> {
-    const { counts } = await api.get<{ counts: Record<string, number> }>('/me/key-packages')
-    const hasLastResort = (await this.db.get<boolean>('kp-last-resort')) === true
-    for (const suite of CIPHERSUITES) {
-      const items: { ciphersuite: string; data: string; lastResort: boolean }[] = []
-      if ((counts[suite] ?? 0) < KEY_PACKAGE_TARGET) {
-        const gen = await createKeyPackages(this.device, suite, KEY_PACKAGE_BATCH, false)
-        for (const kp of gen.stored) await this.storeKeyPackage(kp)
-        items.push(...gen.upload)
-      }
-      if (!hasLastResort) {
-        const gen = await createKeyPackages(this.device, suite, 1, true)
-        for (const kp of gen.stored) await this.storeKeyPackage(kp)
-        items.push(...gen.upload)
-      }
-      if (items.length > 0) await api.post('/me/key-packages', { keyPackages: items })
-    }
-    if (!hasLastResort) await this.db.put('kp-last-resort', true)
+  private require(spaceId: string): SpaceClient {
+    const client = this.clients.get(spaceId)
+    if (!client) throw new NotReadyError()
+    return client
   }
 
-  private async storeKeyPackage(kp: StoredKeyPackage): Promise<void> {
-    this.keyPackages.set(kp.ref, kp)
-    await this.db.put(`kp:${kp.ref}`, kp)
+  sendText(spaceId: string, channelId: string, body: string): Promise<void> {
+    return this.require(spaceId).send(channelId, body)
   }
 
-  private welcomeRunning: Promise<void> | null = null
+  editText(spaceId: string, channelId: string, message: ChatMessage, body: string): Promise<void> {
+    return this.require(spaceId).edit(channelId, message, body)
+  }
 
-  processWelcomes(): Promise<void> {
-    this.welcomeRunning ??= this.processWelcomesInner().finally(() => {
-      this.welcomeRunning = null
+  deleteMessage(spaceId: string, channelId: string, message: ChatMessage): Promise<void> {
+    return this.require(spaceId).deleteMessage(channelId, message)
+  }
+
+  loadOlder(spaceId: string, channelId: string): Promise<void> {
+    return this.require(spaceId).loadOlder(channelId)
+  }
+
+  // ---------- Creating and joining ----------
+
+  private async ticket(spaceId: string): Promise<{ ticket: string; nonce: string }> {
+    const nonce = randomKey()
+    const { ticket } = await api.post<{ ticket: string }>('/space-tickets', {
+      commitment: spaceTicketCommitment(spaceId, nonce),
     })
-    return this.welcomeRunning
+    return { ticket, nonce }
   }
 
-  private async processWelcomesInner(): Promise<void> {
-    const { welcomes } = await api.get<{ welcomes: WelcomeItem[] }>('/me/welcomes')
-    const latest = new Map<string, WelcomeItem>()
-    for (const w of welcomes) latest.set(w.channelId, w)
-    let used = false
-    for (const w of latest.values()) {
-      await this.queue(w.channelId).run(async () => {
-        try {
-          const { group, usedRef } = await joinFromWelcome(
-            fromBase64Url(w.data),
-            groupIdFor(w.channelId, w.generation),
-            (ref) => this.keyPackages.get(ref),
-          )
-          const state = await api.get<ChannelState>(`/channels/${w.channelId}`)
-          if (state.generation === w.generation && state.inGroup && state.joinedSeq !== null) {
-            await this.saveGroup(w.channelId, {
-              generation: w.generation,
-              cursor: state.joinedSeq,
-              group,
-            })
-          }
-          const kp = this.keyPackages.get(usedRef)
-          if (kp && !kp.lastResort) {
-            this.keyPackages.delete(usedRef)
-            await this.db.delete(`kp:${usedRef}`)
-          }
-          used = true
-        } catch {
-          // The welcome is stale or was not meant for any key package of this device.
-        }
-      })
-    }
-    for (const w of welcomes) await api.del(`/me/welcomes/${w.id}`).catch(() => undefined)
-    if (used) await this.ensureKeyPackages()
-    for (const w of latest.values()) void this.syncChannel(w.channelId)
+  /** Saves a new membership to the keyring first, so a crash never leaves it unreachable. */
+  private async claimKeyringSlot(spaceId: string, item: KeyringSpace): Promise<void> {
+    const saved = await this.keyring.updateSpace(spaceId, (cur) => cur ?? item)
+    if (!saved || saved.memberId !== item.memberId) throw new Error('already joining')
   }
 
-  // ---------- Group state ----------
-
-  private async loadGroup(channelId: string): Promise<LocalGroup | null> {
-    const cached = this.groups.get(channelId)
-    if (cached) return cached
-    const stored = await this.db.get<StoredGroup>(`group:${channelId}`)
-    if (!stored) return null
-    const local = {
-      generation: stored.generation,
-      cursor: stored.cursor,
-      group: decodeGroup(stored.state),
-    }
-    this.groups.set(channelId, local)
-    return local
+  private async abandon(spaceId: string, memberId: string): Promise<void> {
+    await this.keyring
+      .updateSpace(spaceId, (cur) => (cur && cur.memberId === memberId ? null : cur))
+      .catch(() => undefined)
+    await this.db.deletePrefix(`kp:${spaceId}:`)
+    await this.db.deletePrefix(`kplr:${spaceId}:`)
   }
 
-  private async saveGroup(channelId: string, local: LocalGroup): Promise<void> {
-    this.groups.set(channelId, local)
-    await this.db.put(`group:${channelId}`, {
-      generation: local.generation,
-      cursor: local.cursor,
-      state: encodeGroup(local.group),
-    } satisfies StoredGroup)
-  }
-
-  private async dropGroup(channelId: string): Promise<void> {
-    this.groups.delete(channelId)
-    await this.db.delete(`group:${channelId}`)
-  }
-
-  /** Brings one channel up to date: creates or joins its group, catches up and adds new devices. */
-  syncChannel(channelId: string): Promise<void> {
-    return this.queue(channelId).run(() => this.syncChannelInner(channelId))
-  }
-
-  private async syncChannelInner(channelId: string): Promise<void> {
-    if (this.stopped) return
-    if (!this.groups.has(channelId)) this.setStatus(channelId, 'syncing')
-    let state: ChannelState
+  /**
+   * Claims the keyring slot, then lets `register` make the membership on the server. Until the
+   * client is in place, keyring changes leave this space alone.
+   */
+  private async join(
+    spaceId: string,
+    item: KeyringSpace,
+    register: (client: SpaceClient) => Promise<void>,
+  ): Promise<SpaceClient> {
+    this.joining.add(spaceId)
     try {
-      state = await api.get<ChannelState>(`/channels/${channelId}`)
-    } catch (err) {
-      if (isApiError(err, 'forbidden') || isApiError(err, 'not_found')) {
-        await this.dropGroup(channelId)
-        this.setStatus(channelId, 'error')
-        return
-      }
-      throw err
-    }
-    let local = await this.loadGroup(channelId)
-    if (local && local.generation !== state.generation) {
-      await this.dropGroup(channelId)
-      local = null
-    }
-    if (!state.initialized) {
-      const group = await createChannelGroup(
-        this.device,
-        channelId,
-        state.generation,
-        state.ciphersuite,
-      )
+      await this.claimKeyringSlot(spaceId, item)
+      const client = new SpaceClient(this, spaceId)
       try {
-        state = await api.post<ChannelState>(`/channels/${channelId}/init`, {
-          generation: state.generation,
-          ciphersuite: state.ciphersuite,
-        })
-        local = { generation: state.generation, cursor: state.lastSeq, group }
-        await this.saveGroup(channelId, local)
+        await register(client)
       } catch (err) {
-        if (!isApiError(err, 'conflict') && !isApiError(err, 'stale_epoch')) throw err
-        state = await api.get<ChannelState>(`/channels/${channelId}`)
+        await this.abandon(spaceId, item.memberId)
+        throw err
       }
+      return await this.addClient(spaceId, client)
+    } finally {
+      this.joining.delete(spaceId)
     }
-    if (!state.inGroup) {
-      if (local) await this.dropGroup(channelId)
-      this.setStatus(channelId, 'waiting')
-      return
-    }
-    if (!local) {
-      this.setStatus(channelId, 'waiting')
-      await api.post(`/channels/${channelId}/rejoin`).catch(() => undefined)
-      return
-    }
-    const ok = await this.catchUp(channelId)
-    if (!ok) return
-    if (state.pendingAdds + state.pendingRemoves > 0) await this.commitPending(channelId)
-    this.setStatus(channelId, 'ready')
   }
 
-  /** Fetches and applies everything after the local cursor. Returns false if the group broke. */
-  private async catchUp(channelId: string): Promise<boolean> {
-    let local = await this.loadGroup(channelId)
-    while (local) {
-      const page = await api.get<MessagesPage>(
-        `/channels/${channelId}/messages?after=${local.cursor}&limit=${LIMITS.messagesPerPage}`,
-      )
-      if (page.messages.length === 0) break
-      const ok = await this.applyMessages(channelId, local, page.messages)
-      if (!ok) return false
-      await this.saveGroup(channelId, local)
-      if (page.messages.length < LIMITS.messagesPerPage) break
-      local = await this.loadGroup(channelId)
+  private async createSpace(
+    kind: SpaceKind,
+    options: {
+      name?: string
+      channelName?: string
+      joinSecretHash?: string
+      proofKey?: string
+      peer?: { spaceId: string; memberId: string }
+    },
+  ): Promise<{ spaceId: string; channelId: string; memberId: string; memberKey: string }> {
+    const spaceId = randomId()
+    const channelId = randomId()
+    const keys = [createSpaceKey()]
+    const { item, member } = await prepareMembership(spaceId, kind, keys, {
+      ...(options.proofKey ? { proofKey: options.proofKey } : {}),
+      ...(options.peer ? { peer: options.peer } : {}),
+    })
+    member.profile = await sealProfile(keys, spaceId, item.memberId, {
+      v: 2,
+      displayName: this.displayName(),
+    })
+    const client = await this.join(spaceId, item, async (client) => {
+      const device = await client.registration()
+      const group = await createSpaceGroup(client.device, spaceId, 0, DEFAULT_CIPHERSUITE)
+      await spaceRequest('POST', spaceId, '', {
+        ...(await this.ticket(spaceId)),
+        ciphersuite: DEFAULT_CIPHERSUITE,
+        kind,
+        ...(options.name ? { name: await sealSpaceName(keys, spaceId, options.name) } : {}),
+        member,
+        device,
+        channels: [
+          {
+            id: channelId,
+            kind: 'text',
+            ...(options.channelName
+              ? { name: await sealChannelName(keys, spaceId, channelId, options.channelName) }
+              : {}),
+          },
+        ],
+        ...(options.joinSecretHash ? { joinSecretHash: options.joinSecretHash } : {}),
+      })
+      await client.adoptGroup(group)
+    })
+    await this.syncSpace(client)
+    return { spaceId, channelId, memberId: item.memberId, memberKey: item.memberKey.pub }
+  }
+
+  async createGuild(
+    name: string,
+    channelName: string,
+  ): Promise<{ spaceId: string; channelId: string }> {
+    const { spaceId, channelId } = await this.createSpace('guild', { name, channelName })
+    return { spaceId, channelId }
+  }
+
+  async previewInvite(
+    spaceId: string,
+    secret: string,
+  ): Promise<{ name: string; memberCount: number; expiresAt: number }> {
+    const parts = inviteParts(secret)
+    const res = await spaceRequest<InvitePreview>(
+      'GET',
+      spaceId,
+      `/invites/${encodeURIComponent(parts.code)}`,
+    )
+    const preview = await openInvitePreview(parts.key, spaceId, res.preview)
+    return { name: preview.name, memberCount: res.memberCount, expiresAt: res.expiresAt }
+  }
+
+  async createInvite(
+    spaceId: string,
+    ttlSeconds: number,
+  ): Promise<{ url: string; expiresAt: number }> {
+    const client = this.require(spaceId)
+    const name = store.get().spaces[spaceId]?.name
+    if (!name) throw new NotReadyError()
+    const { secret, expiresAt } = await client.createInvite(name, ttlSeconds)
+    return { url: `${location.origin}/#/invite/${spaceId}/${secret}`, expiresAt }
+  }
+
+  async acceptInvite(spaceId: string, secret: string): Promise<void> {
+    if (this.keyring.getSpace(spaceId)) return
+    const parts = inviteParts(secret)
+    const { item, member } = await prepareMembership(spaceId, 'guild', [], {})
+    const client = await this.join(spaceId, item, async (client) => {
+      const device = await client.registration()
+      await spaceRequest('POST', spaceId, `/invites/${encodeURIComponent(parts.code)}`, {
+        ...(await this.ticket(spaceId)),
+        member,
+        device,
+        proof: joinProof(inviteProofKey(parts.key), spaceId, item.memberId, item.memberKey.pub),
+      })
+    })
+    void this.syncSpace(client)
+  }
+
+  /** Opens the direct message with a member of a guild, creating it if needed. */
+  async openDm(guildId: string, peerMemberId: string): Promise<string> {
+    for (const s of this.keyring.listSpaces()) {
+      if (s.kind === 'dm' && s.peer?.spaceId === guildId && s.peer.memberId === peerMemberId) {
+        return s.spaceId
+      }
     }
-    if (local)
-      await api.post(`/channels/${channelId}/ack`, { seq: local.cursor }).catch(() => undefined)
-    return true
-  }
-
-  private async applyMessages(
-    channelId: string,
-    local: LocalGroup,
-    messages: StoredMessage[],
-  ): Promise<boolean> {
-    for (const m of messages) {
-      if (m.seq <= local.cursor) continue
-      if (m.generation !== local.generation) {
-        local.cursor = m.seq
-        continue
-      }
-      if (m.senderDeviceId === this.device.deviceId) {
-        if (m.kind === 'commit' && groupEpoch(local.group) <= m.epoch)
-          return this.breakGroup(channelId)
-        local.cursor = m.seq
-        continue
-      }
-      try {
-        const result = await processIncoming(local.group, fromBase64Url(m.data))
-        local.group = result.group
-        if (result.kind === 'application') {
-          await this.applyPayload(channelId, m, result.sender, result.plaintext)
-        } else if (result.removedSelf) {
-          await this.dropGroup(channelId)
-          this.setStatus(channelId, 'waiting')
-          return false
-        }
-      } catch {
-        if (m.kind === 'commit') return this.breakGroup(channelId)
-        await this.storeMessage(channelId, {
-          seq: m.seq,
-          senderUserId: m.senderUserId,
-          senderDeviceId: m.senderDeviceId,
-          ts: m.ts,
-          body: '',
-          edited: false,
-          undecryptable: true,
-        })
-      }
-      local.cursor = m.seq
+    const guild = this.require(guildId)
+    const snap = guild.snapshot ?? (await guild.refresh())
+    const peer = snap.members.find((m) => m.memberId === peerMemberId && !m.left)
+    if (!peer) throw new NotReadyError()
+    const joinSecret = randomKey()
+    const proofKey = randomKey()
+    const created = await this.createSpace('dm', {
+      joinSecretHash: hashSecret(joinSecret),
+      proofKey,
+      peer: { spaceId: guildId, memberId: peerMemberId },
+    })
+    const guildItem = guild.item
+    const invite: DmInvite = {
+      v: 2,
+      t: 'dm_invite',
+      spaceId: created.spaceId,
+      joinSecret,
+      proofKey,
+      peerMemberId: created.memberId,
+      peerKey: created.memberKey,
+      from: guildItem.memberId,
     }
-    return true
+    const data = await sealMailbox(
+      { spaceId: guildId, to: peerMemberId },
+      peer.mailboxKey,
+      { memberId: guildItem.memberId, priv: guildItem.memberKey.priv },
+      invite,
+    )
+    await guild.call('POST', '/mailbox', { to: peerMemberId, data })
+    return created.spaceId
   }
 
-  private async breakGroup(channelId: string): Promise<boolean> {
-    await this.dropGroup(channelId)
-    this.setStatus(channelId, 'waiting')
-    await api.post(`/channels/${channelId}/rejoin`).catch(() => undefined)
-    return false
-  }
-
-  private async commitPending(channelId: string): Promise<void> {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const sync = await api.post<SyncResponse>(`/channels/${channelId}/sync`)
-      if (sync.adds.length === 0 && sync.removes.length === 0) return
-      const local = await this.loadGroup(channelId)
-      if (!local) return
-      if (sync.generation !== local.generation || sync.epoch !== groupEpoch(local.group)) {
-        if (!(await this.catchUp(channelId))) return
-        continue
-      }
-      const removes = sync.removes.map((r) => r.deviceId)
-      let adds = sync.adds
-      let out
-      try {
-        out = await commitMembershipChanges(local.group, adds, removes, fromBase64Url)
-      } catch {
-        const valid = []
-        for (const add of adds) {
+  private async processMailbox(spaceId: string): Promise<void> {
+    const client = this.clients.get(spaceId)
+    if (!client || this.mailboxRunning.has(spaceId)) return
+    this.mailboxRunning.add(spaceId)
+    try {
+      for (const { id, invite } of await client.readMailbox()) {
+        let done = true
+        if (!this.keyring.getSpace(invite.spaceId)) {
           try {
-            await commitMembershipChanges(local.group, [add], [], fromBase64Url)
-            valid.push(add)
-          } catch {
-            // Skip key packages that fail validation; the device stays pending.
+            await this.joinDm(spaceId, invite)
+          } catch (err) {
+            // Used up or deleted invites are dropped; anything else is retried later.
+            done = isApiError(err, 'not_found') || isApiError(err, 'limit_reached')
           }
         }
-        adds = valid
-        if (adds.length === 0 && removes.length === 0) return
-        out = await commitMembershipChanges(local.group, adds, removes, fromBase64Url)
+        if (done) await client.call('DELETE', `/mailbox/${id}`).catch(() => undefined)
       }
-      try {
-        await api.post(`/channels/${channelId}/commit`, {
-          generation: local.generation,
-          epoch: groupEpoch(local.group),
-          commit: toBase64Url(out.commit),
-          ...(out.welcome ? { welcome: toBase64Url(out.welcome) } : {}),
-          added: out.added.map((a) => a.deviceId),
-          removed: out.removed.map((r) => r.deviceId),
-        })
-        local.group = out.accepted
-        await this.saveGroup(channelId, local)
-        this.epochListeners.forEach((l) => l(channelId))
-        return
-      } catch (err) {
-        if (!isApiError(err, 'stale_epoch')) throw err
-        if (!(await this.catchUp(channelId))) return
-      }
-    }
-  }
-
-  // ---------- Messages ----------
-
-  private async applyPayload(
-    channelId: string,
-    m: StoredMessage,
-    sender: { userId: string; deviceId: string },
-    plaintext: Uint8Array,
-  ): Promise<void> {
-    let payload: AppPayload
-    try {
-      payload = decodePayload(plaintext)
     } catch {
-      return
+      // Retried on the next mailbox event or sync.
+    } finally {
+      this.mailboxRunning.delete(spaceId)
     }
-    if (payload.t === 'text') {
-      await this.storeMessage(channelId, {
-        seq: m.seq,
-        senderUserId: sender.userId,
-        senderDeviceId: sender.deviceId,
-        ts: m.ts,
-        body: payload.body,
-        edited: false,
+  }
+
+  private async joinDm(guildId: string, invite: DmInvite): Promise<void> {
+    const spaceId = invite.spaceId
+    const { item, member } = await prepareMembership(spaceId, 'dm', [], {
+      proofKey: invite.proofKey,
+      peer: { spaceId: guildId, memberId: invite.from },
+      ledger: { [invite.peerMemberId]: invite.peerKey },
+    })
+    const client = await this.join(spaceId, item, async (client) => {
+      const device = await client.registration()
+      await spaceRequest('POST', spaceId, '/join', {
+        ...(await this.ticket(spaceId)),
+        joinSecret: invite.joinSecret,
+        member,
+        device,
+        proof: joinProof(
+          fromBase64Url(invite.proofKey),
+          spaceId,
+          item.memberId,
+          item.memberKey.pub,
+        ),
       })
-      if (this.activeChannel !== channelId) {
-        store.set((s) => ({ unread: { ...s.unread, [channelId]: (s.unread[channelId] ?? 0) + 1 } }))
-      }
-    } else if (payload.t === 'edit') {
-      const target = await this.db.get<ChatMessage>(`msg:${channelId}:${pad(payload.target)}`)
-      if (target && target.senderUserId === sender.userId) {
-        await this.storeMessage(channelId, { ...target, body: payload.body, edited: true })
-      }
-    } else if (payload.t === 'delete') {
-      const target = await this.db.get<ChatMessage>(`msg:${channelId}:${pad(payload.target)}`)
-      if (target && target.senderUserId === sender.userId)
-        await this.removeLocalMessage(channelId, payload.target)
-    }
-  }
-
-  private async storeMessage(channelId: string, message: ChatMessage): Promise<void> {
-    await this.db.put(`msg:${channelId}:${pad(message.seq)}`, message)
-    store.set((s) => {
-      const list = (s.messages[channelId] ?? []).filter((x) => x.seq !== message.seq)
-      list.push(message)
-      list.sort((a, b) => a.seq - b.seq)
-      return { messages: { ...s.messages, [channelId]: list.slice(-HISTORY_WINDOW) } }
     })
+    void this.syncSpace(client)
   }
 
-  private async removeLocalMessage(channelId: string, seq: number): Promise<void> {
-    await this.db.delete(`msg:${channelId}:${pad(seq)}`)
-    store.set((s) => ({
-      messages: {
-        ...s.messages,
-        [channelId]: (s.messages[channelId] ?? []).filter((x) => x.seq !== seq),
-      },
-    }))
+  async leaveSpace(spaceId: string): Promise<void> {
+    await this.require(spaceId).call('POST', '/leave')
+    await this.forgetSpace(spaceId, true)
   }
 
-  async loadHistory(channelId: string): Promise<void> {
-    const list = await this.db.list<ChatMessage>(`msg:${channelId}:`, {
-      reverse: true,
-      limit: HISTORY_WINDOW,
-    })
-    list.reverse()
-    store.set((s) => ({ messages: { ...s.messages, [channelId]: list } }))
-  }
-
-  private sendPayload(channelId: string, payload: AppPayload): Promise<number> {
-    return this.queue(channelId).run(async () => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const local = await this.loadGroup(channelId)
-        if (!local) throw new Error('not_ready')
-        const epoch = groupEpoch(local.group)
-        const { data, group } = await encryptApplication(local.group, encodePayload(payload))
-        local.group = group
-        await this.saveGroup(channelId, local)
-        try {
-          const { seq } = await api.post<{ seq: number }>(`/channels/${channelId}/messages`, {
-            generation: local.generation,
-            epoch,
-            data: toBase64Url(data),
-          })
-          return seq
-        } catch (err) {
-          if (!isApiError(err, 'stale_epoch') && !isApiError(err, 'sync_required')) throw err
-          await this.syncChannelInner(channelId)
-        }
-      }
-      throw new Error('send_failed')
-    })
-  }
-
-  async sendText(channelId: string, body: string): Promise<void> {
-    const seq = await this.sendPayload(channelId, { v: 1, t: 'text', body })
-    await this.storeMessage(channelId, {
-      seq,
-      senderUserId: this.me.userId,
-      senderDeviceId: this.device.deviceId,
-      ts: Date.now(),
-      body,
-      edited: false,
-    })
-  }
-
-  async editText(channelId: string, target: ChatMessage, body: string): Promise<void> {
-    await this.sendPayload(channelId, { v: 1, t: 'edit', target: target.seq, body })
-    await this.storeMessage(channelId, { ...target, body, edited: true })
-  }
-
-  async deleteMessage(channelId: string, target: ChatMessage): Promise<void> {
-    await this.sendPayload(channelId, { v: 1, t: 'delete', target: target.seq })
-    if (target.senderDeviceId === this.device.deviceId || target.senderUserId === this.me.userId) {
-      await api.del(`/channels/${channelId}/messages/${target.seq}`).catch(() => undefined)
-    }
-    await this.removeLocalMessage(channelId, target.seq)
-  }
-
-  hasGroup(channelId: string): boolean {
-    return this.groups.has(channelId)
+  async deleteSpace(spaceId: string): Promise<void> {
+    await this.require(spaceId).call('DELETE', '')
+    await this.forgetSpace(spaceId, true)
   }
 
   // ---------- Safety codes ----------
 
-  async safetyCode(peerUserId: string, preferredChannel?: string): Promise<SafetyCode | null> {
-    const dm = this.me.dms.find((d) => d.peerId === peerUserId)
-    const candidates = [preferredChannel, dm?.channelId, ...this.allChannelIds()].filter(
-      (x): x is string => !!x,
-    )
-    for (const channelId of candidates) {
-      const local = await this.loadGroup(channelId)
-      if (!local) continue
-      const code = safetyCodeFromGroup(local.group, this.me.userId, peerUserId)
-      if (code) return code
-    }
-    return null
+  safetyCode(spaceId: string, memberId: string): SafetyCode | null {
+    return this.clients.get(spaceId)?.safetyCode(memberId) ?? null
   }
 
-  async markVerified(peerUserId: string, fingerprint: string | null): Promise<void> {
-    if (fingerprint) {
-      const entry = { userId: peerUserId, fingerprint, at: Date.now() }
-      await this.db.put(`verified:${peerUserId}`, entry)
-      store.set((s) => ({
-        verified: { ...s.verified, [peerUserId]: { fingerprint, at: entry.at } },
-      }))
-    } else {
-      await this.db.delete(`verified:${peerUserId}`)
-      store.set((s) => {
-        return {
-          verified: Object.fromEntries(
-            Object.entries(s.verified).filter(([k]) => k !== peerUserId),
-          ),
-        }
-      })
-    }
+  async markVerified(spaceId: string, memberId: string, fingerprint: string | null): Promise<void> {
+    const key = `${spaceId}:${memberId}`
+    await this.keyring.updateRoot((root) => {
+      const verified = Object.fromEntries(Object.entries(root.verified).filter(([k]) => k !== key))
+      if (fingerprint) verified[key] = { fingerprint, at: Date.now() }
+      return { ...root, verified }
+    })
+    store.set({ verified: this.keyring.getRoot().verified })
   }
 
   // ---------- Calls ----------
 
-  async callKey(
-    channelId: string,
-    deviceId: string,
-  ): Promise<{ key: Uint8Array; epoch: number } | null> {
-    const local = await this.loadGroup(channelId)
-    if (!local) return null
-    return { key: await exportCallKey(local.group, deviceId), epoch: groupEpoch(local.group) }
-  }
-
-  // ---------- Account ----------
-
-  async wipeLocal(): Promise<void> {
-    this.stop()
-    await this.db.wipe()
+  hasGroup(spaceId: string): boolean {
+    return this.clients.get(spaceId)?.hasGroup() ?? false
   }
 }

@@ -1,7 +1,6 @@
 import { type FormEvent, useState } from 'react'
 import { ArrowLeft, Menu, QrCode } from 'lucide-react'
 import { type Lang, type MessageKey, formatDate, setLang, t, useLang } from '../i18n/index.ts'
-import { api } from '../lib/api.ts'
 import { errorKey, useEngine } from '../lib/hooks.ts'
 import { deleteAccount, forgetThisDevice, logout } from '../lib/session.ts'
 import { useApp } from '../lib/store.ts'
@@ -11,9 +10,10 @@ import { ConfirmDialog, LinkQrDialog } from './Dialogs.tsx'
 export function Settings({ onMenu }: { onMenu: () => void }) {
   const lang = useLang()
   const engine = useEngine()
-  const me = useApp((s) => s.me)!
+  const me = useApp((s) => s.account)!
   const [theme, setThemeState] = useState<Theme>(getTheme())
   const [name, setName] = useState(me.displayName)
+  const [confirmLogout, setConfirmLogout] = useState(false)
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState<MessageKey | null>(null)
   const [qr, setQr] = useState(false)
@@ -24,8 +24,7 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
     e.preventDefault()
     setError(null)
     try {
-      await api.patch('/me', { displayName: name.trim() })
-      await engine.refreshMe()
+      await engine.setDisplayName(name.trim())
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
     } catch (err) {
@@ -77,7 +76,7 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
                   maxLength={64}
                   onChange={(e) => setName(e.target.value)}
                 />
-                <span className="hint">{t('auth.displayNameHint')}</span>
+                <span className="hint">{t('settings.nameEncrypted')}</span>
               </div>
               <div className="row">
                 <button
@@ -155,7 +154,7 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
               {me.devices.map((d) => (
                 <li key={d.id} className="card-row">
                   <span className="grow">
-                    <span className="title-md">{d.label}</span>
+                    <span className="title-md">{d.label || t('devices.unnamed')}</span>
                     <span className="body-sm muted">
                       {d.id === me.deviceId ? t('devices.thisDevice') : lastSeen(d.lastSeenDay)}
                     </span>
@@ -179,20 +178,27 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
               {t('settings.account')}
             </h2>
             <div className="row">
-              <button type="button" className="btn btn-secondary" onClick={() => void logout()}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => (me.passkeyUnlock ? void logout() : setConfirmLogout(true))}
+              >
                 {t('settings.logout')}
               </button>
               <button
                 type="button"
                 className="btn btn-ghost"
                 onClick={async () => {
-                  await api.del(`/me/devices/${me.deviceId}`).catch(() => undefined)
+                  await engine.removeDevice(me.deviceId).catch(() => undefined)
                   await forgetThisDevice()
                 }}
               >
                 {t('devices.unlinkThis')}
               </button>
             </div>
+            {!me.passkeyUnlock ? (
+              <p className="body-sm muted">{t('settings.noPasskeyUnlock')}</p>
+            ) : null}
             <div className="danger-zone">
               <h3 className="title-md error-text">{t('account.deleteTitle')}</h3>
               <p className="body-sm">{t('account.deleteBody')}</p>
@@ -218,9 +224,18 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
           danger
           onClose={() => setRemoveDevice(null)}
           onConfirm={async () => {
-            await api.del(`/me/devices/${removeDevice}`)
-            await engine.refreshMe()
+            await engine.removeDevice(removeDevice)
           }}
+        />
+      ) : null}
+      {confirmLogout ? (
+        <ConfirmDialog
+          title={t('settings.logout')}
+          body={t('settings.logoutNoUnlock')}
+          confirmLabel={t('settings.logout')}
+          danger
+          onClose={() => setConfirmLogout(false)}
+          onConfirm={() => logout()}
         />
       ) : null}
       {confirmDelete ? (

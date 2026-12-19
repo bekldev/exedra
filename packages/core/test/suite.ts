@@ -1,16 +1,23 @@
 import { describe, expect, it } from 'vitest'
 import {
-  type ChannelState,
-  type GuildSnapshot,
-  type MeResponse,
+  type AccountResponse,
+  type HandshakeItem,
+  type KeyringItem,
+  type MailboxItem,
   type MessagesPage,
-  type ServerEvent,
+  type MlsStatus,
+  type SessionStarted,
+  type SpaceEvent,
+  type SpaceSnapshot,
+  type StoredMessage,
   type SyncResponse,
+  type WelcomeItem,
   fromBase64Url,
   randomId,
   toBase64Url,
   utf8,
 } from '@exedra/protocol'
+import type { ServerEvent } from '../src/index.ts'
 import { fakeAuthenticationResponse, fakeRegistrationResponse } from './fakes.ts'
 
 export { createFakeMedia, createFakeVerifier } from './fakes.ts'
@@ -25,7 +32,14 @@ export interface Harness {
   origin: string
   fetch(
     path: string,
-    init: { method?: string; body?: unknown; cookie?: string; ip: string; origin?: string },
+    init: {
+      method?: string
+      body?: unknown
+      cookie?: string
+      ip: string
+      origin?: string
+      headers?: Record<string, string>
+    },
   ): Promise<Response>
   socket(path: string, cookie: string, ip: string): Promise<TestSocket>
 }
@@ -41,97 +55,175 @@ class ApiFailure extends Error {
   }
 }
 
+const SUITE = 'MLS_256_XWING_AES256GCM_SHA512_Ed25519'
+const COOKIE = '__Secure-exedra_session'
 let ipCounter = 1
+
+const opaque = (text: string) => toBase64Url(utf8(text))
+const secret = () => randomId(32)
+
+async function sha256(bytes: Uint8Array): Promise<string> {
+  return toBase64Url(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>)),
+  )
+}
+
+const hashSecret = (s: string) => sha256(fromBase64Url(s))
+
+async function parse<T>(res: Response): Promise<T> {
+  const text = await res.text()
+  const data = text ? (JSON.parse(text) as unknown) : undefined
+  if (!res.ok) {
+    throw new ApiFailure(res.status, (data as { error?: string } | undefined)?.error ?? '')
+  }
+  return data as T
+}
 
 class Client {
   cookie = ''
-  userId = ''
+  accountId = ''
   deviceId = ''
   credentialId = ''
   readonly ip = `10.${Math.floor(ipCounter / 250)}.${ipCounter++ % 250}.1`
 
-  private readonly h: Harness
+  readonly h: Harness
 
   constructor(h: Harness) {
     this.h = h
   }
 
-  async raw(method: string, path: string, body?: unknown): Promise<Response> {
-    const res = await this.h.fetch(`/api/v1${path}`, {
+  /** Behaves like a browser: the session cookie only goes to account paths. */
+  async raw(method: string, path: string, body?: unknown, headers?: Record<string, string>) {
+    const res = await this.h.fetch(`/api/v2${path}`, {
       method,
       body,
-      cookie: this.cookie,
+      cookie: path.startsWith('/account') ? this.cookie : '',
       ip: this.ip,
+      ...(headers ? { headers } : {}),
     })
     const setCookie = res.headers.get('Set-Cookie')
     if (setCookie) {
-      const value = /__Host-exedra_session=([^;]*)/.exec(setCookie)?.[1] ?? ''
-      this.cookie = value ? `__Host-exedra_session=${value}` : ''
+      expect(setCookie).toContain('Path=/api/v2/account')
+      const value = new RegExp(`${COOKIE}=([^;]*)`).exec(setCookie)?.[1] ?? ''
+      this.cookie = value ? `${COOKIE}=${value}` : ''
     }
     return res
   }
 
   async api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
-    const res = await this.raw(method, path, body)
-    const text = await res.text()
-    const data = text ? (JSON.parse(text) as unknown) : undefined
-    if (!res.ok)
-      throw new ApiFailure(res.status, (data as { error?: string } | undefined)?.error ?? '')
-    return data as T
+    return parse<T>(await this.raw(method, path, body))
   }
 
-  async register(name: string): Promise<this> {
+  async register(): Promise<this> {
     const { token, options } = await this.api<{ token: string; options: { challenge: string } }>(
       'POST',
-      '/auth/register/options',
-      { displayName: name },
+      '/account/register/options',
+      { passkeyName: 'Test' },
     )
     this.credentialId = randomId()
-    const res = await this.api<{ userId: string; deviceId: string }>(
-      'POST',
-      '/auth/register/verify',
-      {
-        token,
-        response: fakeRegistrationResponse(options.challenge, this.credentialId),
-        deviceLabel: 'Test browser',
-      },
-    )
-    this.userId = res.userId
+    const res = await this.api<SessionStarted>('POST', '/account/register/verify', {
+      token,
+      response: fakeRegistrationResponse(options.challenge, this.credentialId),
+      deviceLabel: opaque('sealed label'),
+      wrappedKey: opaque('wrapped account key'),
+      keyring: [{ id: randomId(), data: opaque('sealed root item') }],
+    })
+    this.accountId = res.accountId
     this.deviceId = res.deviceId
     return this
   }
 
-  async login(keepDevice: boolean): Promise<{ newDevice: boolean }> {
+  async login(keepDevice: boolean): Promise<SessionStarted> {
     const { token, options } = await this.api<{ token: string; options: { challenge: string } }>(
       'POST',
-      '/auth/login/options',
+      '/account/login/options',
       {},
     )
-    const res = await this.api<{ deviceId: string; newDevice: boolean }>(
-      'POST',
-      '/auth/login/verify',
-      {
-        token,
-        response: fakeAuthenticationResponse(options.challenge, this.credentialId, this.userId),
-        deviceLabel: 'Test browser',
-        ...(keepDevice ? { deviceId: this.deviceId } : {}),
-      },
-    )
+    const res = await this.api<SessionStarted>('POST', '/account/login/verify', {
+      token,
+      response: fakeAuthenticationResponse(options.challenge, this.credentialId, this.accountId),
+      ...(keepDevice ? { deviceId: this.deviceId } : {}),
+    })
     this.deviceId = res.deviceId
-    return { newDevice: res.newDevice }
+    return res
   }
 
-  async uploadKeyPackages(n = 3): Promise<void> {
-    const keyPackages = Array.from({ length: n }, (_, i) => ({
-      ciphersuite: 'MLS_256_XWING_AES256GCM_SHA512_Ed25519',
-      data: toBase64Url(new TextEncoder().encode(`kp-${this.deviceId}-${i}`)),
-      lastResort: i === n - 1,
-    }))
-    await this.api('POST', '/me/key-packages', { keyPackages })
+  async ticket(spaceId: string): Promise<{ ticket: string; nonce: string }> {
+    const nonce = secret()
+    const commitment = await sha256(utf8(`exedra-space-ticket:${spaceId}:${nonce}`))
+    const { ticket } = await this.api<{ ticket: string }>('POST', '/account/space-tickets', {
+      commitment,
+    })
+    return { ticket, nonce }
   }
 
   socket(path: string): Promise<TestSocket> {
-    return this.h.socket(`/api/v1${path}`, this.cookie, this.ip)
+    return this.h.socket(`/api/v2${path}`, path.startsWith('/account') ? this.cookie : '', this.ip)
+  }
+}
+
+function deviceRegistration(mdid = randomId()) {
+  return {
+    mdid,
+    signatureKey: opaque(`sig-${mdid}`),
+    cert: opaque(`cert-${mdid}`),
+    keyPackages: [
+      { ciphersuite: SUITE, data: opaque(`kp-${mdid}-0`), lastResort: false },
+      { ciphersuite: SUITE, data: opaque(`kp-${mdid}-1`), lastResort: true },
+    ],
+  }
+}
+
+async function memberRegistration(memberSecret: string, memberId = randomId()) {
+  return {
+    memberId,
+    secretHash: await hashSecret(memberSecret),
+    signingKey: opaque(`member-${memberId}`),
+    mailboxKey: opaque(`mailbox-${memberId}`),
+    keySig: opaque(`keysig-${memberId}`),
+  }
+}
+
+/** One device of one member in one space, talking with a member token. */
+class Member {
+  token = ''
+  readonly client: Client
+  readonly spaceId: string
+  readonly memberId: string
+  readonly mdid: string
+  memberSecret: string
+
+  constructor(client: Client, spaceId: string, memberId: string, mdid: string, s: string) {
+    this.client = client
+    this.spaceId = spaceId
+    this.memberId = memberId
+    this.mdid = mdid
+    this.memberSecret = s
+  }
+
+  async auth(): Promise<this> {
+    const res = await this.client.api<{ token: string }>('POST', `/s/${this.spaceId}/auth`, {
+      memberId: this.memberId,
+      secret: this.memberSecret,
+      mdid: this.mdid,
+    })
+    this.token = res.token
+    return this
+  }
+
+  async api<T = unknown>(method: string, path: string, body?: unknown): Promise<T> {
+    const res = await this.client.raw(method, `/s/${this.spaceId}${path}`, body, {
+      Authorization: `Bearer ${this.token}`,
+    })
+    return parse<T>(res)
+  }
+
+  snapshot(): Promise<SpaceSnapshot> {
+    return this.api<SpaceSnapshot>('GET', '')
+  }
+
+  socket(): Promise<TestSocket> {
+    return this.client.socket(`/s/${this.spaceId}/ws?token=${this.token}`)
   }
 }
 
@@ -146,557 +238,683 @@ async function expectFailure(p: Promise<unknown>, code: string): Promise<void> {
   throw new Error(`expected failure ${code}`)
 }
 
-const opaque = (text: string) => toBase64Url(new TextEncoder().encode(text))
-
-async function guildWithMembers(h: Harness, names: string[]) {
-  const clients = await Promise.all(names.map((n) => new Client(h).register(n)))
-  const [owner, ...others] = clients
-  const { guildId } = await owner!.api<{ guildId: string }>('POST', '/guilds', {
-    name: 'Seminar',
-    firstChannelName: 'allgemeines',
+async function createSpace(
+  client: Client,
+  kind: 'guild' | 'dm' = 'guild',
+  extra: Record<string, unknown> = {},
+) {
+  const spaceId = randomId()
+  const memberSecret = secret()
+  const member = await memberRegistration(memberSecret)
+  const device = deviceRegistration()
+  const channelId = randomId()
+  await client.api('POST', `/s/${spaceId}`, {
+    ...(await client.ticket(spaceId)),
+    ciphersuite: SUITE,
+    kind,
+    ...(kind === 'guild' ? { name: opaque('sealed name') } : {}),
+    member,
+    device,
+    channels: [{ id: channelId, kind: 'text', name: opaque('sealed channel') }],
+    ...extra,
   })
-  if (others.length > 0) {
-    const invite = await owner!.api<{ code: string }>('POST', `/guilds/${guildId}/invites`, {
-      ttlSeconds: 3600,
-    })
-    for (const c of others) await c.api('POST', `/invites/${guildId}/${invite.code}`)
-  }
-  const snap = await owner!.api<GuildSnapshot>('GET', `/guilds/${guildId}`)
-  return { clients, guildId, channelId: snap.channels[0]!.id }
+  const owner = await new Member(client, spaceId, member.memberId, device.mdid, memberSecret).auth()
+  return { owner, spaceId, channelId }
 }
 
-/** Sets up an initialized group with all members added, using opaque stand-in ciphertexts. */
-async function groupWithAll(h: Harness, names: string[]) {
-  const g = await guildWithMembers(h, names)
-  const [owner, ...others] = g.clients
-  for (const c of others) await c.uploadKeyPackages()
-  const state = await owner!.api<ChannelState>('GET', `/channels/${g.channelId}`)
-  await owner!.api('POST', `/channels/${g.channelId}/init`, {
-    generation: state.generation,
-    ciphersuite: state.ciphersuite,
+async function createInvite(owner: Member) {
+  const code = secret()
+  await owner.api('POST', '/invites', {
+    codeHash: await hashSecret(code),
+    ttlSeconds: 3600,
+    preview: opaque('sealed preview'),
+    sealedKey: { keyIndex: 0, data: opaque('sealed invite key') },
   })
-  const sync = await owner!.api<SyncResponse>('POST', `/channels/${g.channelId}/sync`)
-  await owner!.api('POST', `/channels/${g.channelId}/commit`, {
+  return code
+}
+
+async function joinSpace(client: Client, spaceId: string, code: string): Promise<Member> {
+  const memberSecret = secret()
+  const member = await memberRegistration(memberSecret)
+  const device = deviceRegistration()
+  await client.api('POST', `/s/${spaceId}/invites/${code}`, {
+    ...(await client.ticket(spaceId)),
+    member,
+    device,
+    proof: secret(),
+  })
+  return new Member(client, spaceId, member.memberId, device.mdid, memberSecret).auth()
+}
+
+async function guildWith(h: Harness, count: number) {
+  const clients = await Promise.all(Array.from({ length: count }, () => new Client(h).register()))
+  const { owner, spaceId, channelId } = await createSpace(clients[0]!)
+  const members = [owner]
+  if (count > 1) {
+    const code = await createInvite(owner)
+    for (const c of clients.slice(1)) members.push(await joinSpace(c, spaceId, code))
+  }
+  return { clients, members, spaceId, channelId }
+}
+
+/** Adds every pending device with stand-in MLS data, as a member's client would. */
+async function commitPending(by: Member, opts: { rotate?: boolean } = {}) {
+  const sync = await by.api<SyncResponse>('POST', '/sync')
+  const rotate = opts.rotate ?? (sync.rotationNeeded || sync.removes.length > 0)
+  return by.api<{ seq: number; epoch: number }>('POST', '/commit', {
     generation: sync.generation,
     epoch: sync.epoch,
-    commit: opaque('commit-add'),
-    welcome: opaque('welcome'),
-    added: sync.adds.map((a) => a.deviceId),
-    removed: [],
+    commit: opaque(`commit-${sync.epoch}`),
+    ...(sync.adds.length > 0 ? { welcome: opaque(`welcome-${sync.epoch}`) } : {}),
+    handover: opaque(`handover-${sync.epoch}`),
+    keyIndex: rotate ? sync.keyIndex + 1 : sync.keyIndex,
+    added: sync.adds.map((a) => a.mdid),
+    removed: sync.removes.map((r) => r.mdid),
   })
-  return g
+}
+
+function send(m: Member, channelId: string, keyIndex: number, text: string) {
+  return m.api<StoredMessage>('POST', `/c/${channelId}/messages`, {
+    keyIndex,
+    msgId: randomId(),
+    data: opaque(text),
+  })
 }
 
 export function defineCoreSuite(name: string, setup: () => Promise<Harness>): void {
   describe(`core against ${name}`, () => {
     it('registers with a passkey, signs in again and rejects anonymous access', async () => {
       const h = await setup()
-      const alice = await new Client(h).register('Alice')
-      const me = await alice.api<MeResponse>('GET', '/me')
-      expect(me.displayName).toBe('Alice')
-      expect(me.devices).toHaveLength(1)
+      const alice = await new Client(h).register()
+      const account = await alice.api<AccountResponse>('GET', '/account')
+      expect(account.devices).toHaveLength(1)
+      expect(account.devices[0]!.label).toBe(opaque('sealed label'))
+      expect(account.wrappedKey).toBe(opaque('wrapped account key'))
+      expect(Object.keys(account).sort()).toEqual([
+        'accountId',
+        'deviceId',
+        'devices',
+        'wrappedKey',
+      ])
 
-      const anonymous = new Client(h)
-      await expectFailure(anonymous.api('GET', '/me'), 'unauthorized')
+      await expectFailure(new Client(h).api('GET', '/account'), 'unauthorized')
 
-      await alice.api('POST', '/auth/logout')
-      await expectFailure(alice.api('GET', '/me'), 'unauthorized')
+      await alice.api('POST', '/account/logout')
+      await expectFailure(alice.api('GET', '/account'), 'unauthorized')
       const firstDevice = alice.deviceId
-      expect(await alice.login(true)).toEqual({ newDevice: false })
+      const again = await alice.login(true)
+      expect(again).toMatchObject({ newDevice: false, wrappedKey: opaque('wrapped account key') })
       expect(alice.deviceId).toBe(firstDevice)
-      expect((await alice.api<MeResponse>('GET', '/me')).userId).toBe(alice.userId)
 
-      // A synced passkey used in a fresh browser becomes a device of its own.
+      // A synced passkey in a fresh browser becomes a device of its own and gets the wrapped key.
       const fresh = await alice.login(false)
       expect(fresh.newDevice).toBe(true)
-      expect(alice.deviceId).not.toBe(firstDevice)
-      expect((await alice.api<MeResponse>('GET', '/me')).devices).toHaveLength(2)
+      expect(fresh.wrappedKey).toBe(opaque('wrapped account key'))
+      await alice.api('PUT', '/account/device-label', { label: opaque('phone') })
+      const devices = (await alice.api<AccountResponse>('GET', '/account')).devices
+      expect(devices.map((d) => d.label)).toEqual([opaque('sealed label'), opaque('phone')])
     })
 
-    it('rejects cross-site requests and invalid input', async () => {
+    it('rejects cross-site requests, invalid input and cookies outside the account path', async () => {
       const h = await setup()
-      const alice = await new Client(h).register('Alice')
-      const res = await h.fetch('/api/v1/guilds', {
-        method: 'POST',
-        body: { name: 'x', firstChannelName: 'y' },
-        cookie: alice.cookie,
-        ip: alice.ip,
-      })
-      expect(res.status).toBe(200)
-      const foreign = await h.fetch('/api/v1/guilds', {
-        method: 'POST',
-        body: { name: 'x', firstChannelName: 'y' },
+      const alice = await new Client(h).register()
+      const foreign = await h.fetch('/api/v2/account/keyring/abcdefghijkl', {
+        method: 'PUT',
+        body: { version: 0, data: opaque('x') },
         cookie: alice.cookie,
         ip: alice.ip,
         origin: 'https://evil.example',
       })
       expect(foreign.status).toBe(403)
       await expectFailure(
-        alice.api('POST', '/guilds', { name: '', firstChannelName: 'y' }),
+        alice.api('PUT', '/account/keyring/abcdefghijkl', { version: 0, data: 'not base64!' }),
         'bad_request',
+      )
+      // The session cookie alone does not open a space.
+      const { spaceId } = await createSpace(alice)
+      const res = await h.fetch(`/api/v2/s/${spaceId}`, { cookie: alice.cookie, ip: alice.ip })
+      expect(res.status).toBe(401)
+    })
+
+    it('stores keyring items with optimistic concurrency', async () => {
+      const h = await setup()
+      const alice = await new Client(h).register()
+      const itemId = randomId()
+      const first = await alice.api<{ version: number }>('PUT', `/account/keyring/${itemId}`, {
+        version: 0,
+        data: opaque('v1'),
+      })
+      expect(first.version).toBe(1)
+      await expectFailure(
+        alice.api('PUT', `/account/keyring/${itemId}`, { version: 0, data: opaque('lost') }),
+        'conflict',
+      )
+      await alice.api('PUT', `/account/keyring/${itemId}`, { version: 1, data: opaque('v2') })
+      let ring = await alice.api<{ items: KeyringItem[] }>('GET', '/account/keyring')
+      expect(ring.items.find((i) => i.id === itemId)).toEqual({
+        id: itemId,
+        version: 2,
+        data: opaque('v2'),
+      })
+      expect(ring.items).toHaveLength(2)
+      await alice.api('DELETE', `/account/keyring/${itemId}`)
+      ring = await alice.api<{ items: KeyringItem[] }>('GET', '/account/keyring')
+      expect(ring.items).toHaveLength(1)
+    })
+
+    it('creates spaces only with a ticket for that space and issues member tokens', async () => {
+      const h = await setup()
+      const alice = await new Client(h).register()
+      const spaceId = randomId()
+      const otherTicket = await alice.ticket(randomId())
+      const body = {
+        ciphersuite: SUITE,
+        kind: 'guild',
+        name: opaque('n'),
+        member: await memberRegistration(secret()),
+        device: deviceRegistration(),
+        channels: [{ id: randomId(), kind: 'text' }],
+      }
+      await expectFailure(
+        alice.api('POST', `/s/${spaceId}`, { ...otherTicket, ...body }),
+        'unauthorized',
       )
       await expectFailure(
-        alice.api('POST', '/guilds', { name: 'a\u0000b', firstChannelName: 'y' }),
-        'bad_request',
+        alice.api('POST', `/s/${spaceId}`, { ticket: 'forged.ticket', nonce: secret(), ...body }),
+        'unauthorized',
       )
+
+      const { owner, spaceId: created } = await createSpace(alice)
+      const snap = await owner.snapshot()
+      expect(snap).toMatchObject({ spaceId: created, kind: 'guild', myMemberId: owner.memberId })
+      expect(snap.mls).toMatchObject({ generation: 0, epoch: 0, keyIndex: 0, inGroup: true })
+      await expectFailure(
+        alice.api('POST', `/s/${created}/auth`, {
+          memberId: owner.memberId,
+          secret: secret(),
+          mdid: owner.mdid,
+        }),
+        'unauthorized',
+      )
+      // A token for one space does not open another.
+      const second = await createSpace(alice)
+      const res = await alice.raw('GET', `/s/${second.spaceId}`, undefined, {
+        Authorization: `Bearer ${owner.token}`,
+      })
+      expect(res.status).toBe(401)
     })
 
     it('enforces roles for channels, invites and removal', async () => {
       const h = await setup()
-      const { clients, guildId } = await guildWithMembers(h, ['Owner', 'Bea', 'Carl'])
-      const [owner, bea, carl] = clients as [Client, Client, Client]
+      const { members } = await guildWith(h, 3)
+      const [owner, bea, carl] = members as [Member, Member, Member]
+      const newChannel = { id: randomId(), kind: 'voice', name: opaque('sealed') }
 
-      await expectFailure(
-        bea.api('POST', `/guilds/${guildId}/channels`, { name: 'neu', kind: 'text' }),
-        'forbidden',
-      )
-      await expectFailure(
-        bea.api('POST', `/guilds/${guildId}/invites`, { ttlSeconds: 3600 }),
-        'forbidden',
-      )
-      await owner.api('PATCH', `/guilds/${guildId}/members/${bea.userId}`, { role: 'admin' })
-      const { channelId } = await bea.api<{ channelId: string }>(
-        'POST',
-        `/guilds/${guildId}/channels`,
-        {
-          name: 'lesesaal',
-          kind: 'voice',
-        },
-      )
-      await bea.api('PATCH', `/guilds/${guildId}/channels/${channelId}`, { name: 'lesesaal-süd' })
-      let snap = await carl.api<GuildSnapshot>('GET', `/guilds/${guildId}`)
-      expect(snap.channels.map((c) => c.name)).toContain('lesesaal-süd')
-      expect(snap.members.find((m) => m.userId === bea.userId)?.role).toBe('admin')
+      await expectFailure(bea.api('POST', '/channels', newChannel), 'forbidden')
+      await expectFailure(createInvite(bea), 'forbidden')
+      await owner.api('PATCH', `/members/${bea.memberId}`, { role: 'admin' })
+      await bea.api('POST', '/channels', newChannel)
+      await bea.api('PATCH', `/channels/${newChannel.id}`, { name: opaque('renamed') })
+      let snap = await carl.snapshot()
+      expect(snap.channels.find((c) => c.id === newChannel.id)?.name).toBe(opaque('renamed'))
+      expect(snap.members.find((m) => m.memberId === bea.memberId)?.role).toBe('admin')
 
-      await expectFailure(
-        bea.api('DELETE', `/guilds/${guildId}/members/${owner.userId}`),
-        'forbidden',
-      )
-      await expectFailure(
-        carl.api('DELETE', `/guilds/${guildId}/members/${bea.userId}`),
-        'forbidden',
-      )
-      await bea.api('DELETE', `/guilds/${guildId}/members/${carl.userId}`)
-      await expectFailure(carl.api('GET', `/guilds/${guildId}`), 'not_found')
-      expect((await carl.api<MeResponse>('GET', '/me')).guilds).toHaveLength(0)
+      await expectFailure(bea.api('DELETE', `/members/${owner.memberId}`), 'forbidden')
+      await expectFailure(carl.api('DELETE', `/members/${bea.memberId}`), 'forbidden')
+      await bea.api('DELETE', `/members/${carl.memberId}`)
+      await expectFailure(carl.snapshot(), 'forbidden')
+      await expectFailure(carl.auth(), 'unauthorized')
 
-      await bea.api('DELETE', `/guilds/${guildId}/channels/${channelId}`)
-      snap = await owner.api<GuildSnapshot>('GET', `/guilds/${guildId}`)
-      expect(snap.channels).toHaveLength(1)
+      snap = await owner.snapshot()
+      const former = snap.members.find((m) => m.memberId === carl.memberId)
+      expect(former).toMatchObject({ left: true })
+      expect(former!.devices.every((d) => d.removed)).toBe(true)
+      expect(snap.mls.rotationNeeded).toBe(true)
+
+      await bea.api('DELETE', `/channels/${newChannel.id}`)
+      expect((await owner.snapshot()).channels).toHaveLength(1)
     })
 
-    it('rejects unknown invites and lets members leave again', async () => {
+    it('previews invites without revealing the name and lets members leave', async () => {
       const h = await setup()
-      const { clients, guildId } = await guildWithMembers(h, ['Owner', 'Bea'])
-      const [owner, bea] = clients as [Client, Client]
-      const stranger = await new Client(h).register('Stranger')
-      await expectFailure(stranger.api('POST', `/invites/${guildId}/${randomId(16)}`), 'not_found')
-      const invite = await owner.api<{ code: string; expiresAt: number }>(
-        'POST',
-        `/guilds/${guildId}/invites`,
-        {
-          ttlSeconds: 86400,
-        },
-      )
-      const preview = await stranger.api<{ guildName: string; memberCount: number }>(
+      const { members, spaceId } = await guildWith(h, 2)
+      const [owner, bea] = members as [Member, Member]
+      const stranger = await new Client(h).register()
+      await expectFailure(joinSpace(stranger, spaceId, secret()), 'not_found')
+      const code = await createInvite(owner)
+      const preview = await stranger.api<{ preview: string; memberCount: number }>(
         'GET',
-        `/invites/${guildId}/${invite.code}`,
+        `/s/${spaceId}/invites/${code}`,
       )
-      expect(preview).toMatchObject({ guildName: 'Seminar', memberCount: 2 })
-      await bea.api('POST', `/guilds/${guildId}/leave`)
-      expect((await owner.api<GuildSnapshot>('GET', `/guilds/${guildId}`)).members).toHaveLength(1)
+      expect(preview).toMatchObject({ preview: opaque('sealed preview'), memberCount: 2 })
+      const joined = await joinSpace(stranger, spaceId, code)
+      const snap = await owner.snapshot()
+      expect(snap.members.find((m) => m.memberId === joined.memberId)?.join).toMatchObject({
+        invite: await hashSecret(code),
+      })
+      expect(snap.invites).toHaveLength(2)
+
+      await bea.api('POST', '/leave')
+      const after = await owner.snapshot()
+      expect(after.members.filter((m) => !m.left)).toHaveLength(2)
     })
 
-    it('orders MLS handshakes by epoch and routes welcome messages', async () => {
+    it('orders MLS handshakes and hands the space keys to new devices', async () => {
       const h = await setup()
-      const { clients, channelId } = await guildWithMembers(h, ['Alice', 'Bob'])
-      const [alice, bob] = clients as [Client, Client]
+      const { members } = await guildWith(h, 2)
+      const [alice, bob] = members as [Member, Member]
 
-      let state = await alice.api<ChannelState>('GET', `/channels/${channelId}`)
-      expect(state.initialized).toBe(false)
-      await alice.api('POST', `/channels/${channelId}/init`, {
-        generation: state.generation,
-        ciphersuite: state.ciphersuite,
-      })
+      expect((await bob.snapshot()).mls.inGroup).toBe(false)
+      await expectFailure(bob.api('POST', '/sync'), 'sync_required')
+      const sync = await alice.api<SyncResponse>('POST', '/sync')
+      expect(sync.adds).toEqual([
+        { memberId: bob.memberId, mdid: bob.mdid, keyPackage: opaque(`kp-${bob.mdid}-0`) },
+      ])
+      const base = {
+        generation: sync.generation,
+        commit: opaque('c'),
+        welcome: opaque('w'),
+        handover: opaque('h'),
+        removed: [],
+      }
       await expectFailure(
-        bob.api('POST', `/channels/${channelId}/init`, {
-          generation: state.generation,
-          ciphersuite: state.ciphersuite,
+        alice.api('POST', '/commit', { ...base, epoch: 5, keyIndex: 0, added: [bob.mdid] }),
+        'stale_epoch',
+      )
+      await expectFailure(
+        alice.api('POST', '/commit', { ...base, epoch: 0, keyIndex: 0, added: [randomId()] }),
+        'bad_request',
+      )
+      await expectFailure(
+        alice.api('POST', '/commit', { ...base, epoch: 0, keyIndex: 3, added: [bob.mdid] }),
+        'bad_request',
+      )
+      const committed = await alice.api<{ seq: number; epoch: number }>('POST', '/commit', {
+        ...base,
+        epoch: 0,
+        keyIndex: 0,
+        commit: opaque('commit-1'),
+        welcome: opaque('welcome-1'),
+        handover: opaque('handover-1'),
+        added: [bob.mdid],
+      })
+      expect(committed.epoch).toBe(1)
+
+      const { welcomes } = await bob.api<{ welcomes: WelcomeItem[] }>('GET', '/welcomes')
+      expect(welcomes).toEqual([
+        expect.objectContaining({
+          seq: committed.seq,
+          data: opaque('welcome-1'),
+          handover: opaque('handover-1'),
+        }),
+      ])
+      await bob.api('DELETE', `/welcomes/${welcomes[0]!.id}`)
+      expect((await bob.api<{ welcomes: unknown[] }>('GET', '/welcomes')).welcomes).toEqual([])
+
+      const log = await alice.api<{ items: HandshakeItem[] }>('GET', '/handshake?after=0')
+      expect(log.items).toEqual([
+        expect.objectContaining({ kind: 'commit', epoch: 0, handover: opaque('handover-1') }),
+      ])
+      expect((await bob.snapshot()).mls).toMatchObject({ inGroup: true, epoch: 1 })
+
+      // A reset starts a new generation that one device then initialises.
+      await expectFailure(
+        bob.api('POST', '/reset', { ciphersuite: 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519' }),
+        'forbidden',
+      )
+      const reset = await alice.api<MlsStatus>('POST', '/reset', {
+        ciphersuite: 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519',
+      })
+      expect(reset).toMatchObject({ generation: 1, initialized: false, inGroup: false })
+      const init = { generation: 1, ciphersuite: 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519' }
+      await bob.api('POST', '/init', init)
+      await expectFailure(alice.api('POST', '/init', init), 'conflict')
+    })
+
+    it('removes and re-adds a device that lost its group state, with fresh key packages', async () => {
+      const h = await setup()
+      const { members } = await guildWith(h, 2)
+      const [alice, bob] = members as [Member, Member]
+      await commitPending(alice)
+      await bob.api('POST', '/rejoin')
+      let sync = await alice.api<SyncResponse>('POST', '/sync')
+      expect(sync.removes).toEqual([{ memberId: bob.memberId, mdid: bob.mdid }])
+      await commitPending(alice)
+      await bob.api('POST', '/key-packages', {
+        replace: true,
+        keyPackages: [{ ciphersuite: SUITE, data: opaque('fresh'), lastResort: true }],
+      })
+      sync = await alice.api<SyncResponse>('POST', '/sync')
+      expect(sync.adds).toEqual([
+        { memberId: bob.memberId, mdid: bob.mdid, keyPackage: opaque('fresh') },
+      ])
+      expect(sync.keyIndex).toBe(1)
+    })
+
+    it('requires a new space key after someone leaves before anyone can send again', async () => {
+      const h = await setup()
+      const { members, channelId } = await guildWith(h, 3)
+      const [alice, bob, carol] = members as [Member, Member, Member]
+      await commitPending(alice)
+      await send(bob, channelId, 0, 'before')
+
+      await alice.api('DELETE', `/members/${carol.memberId}`)
+      await expectFailure(send(alice, channelId, 0, 'too early'), 'sync_required')
+      const sync = await bob.api<SyncResponse>('POST', '/sync')
+      expect(sync.removes).toEqual([{ memberId: carol.memberId, mdid: carol.mdid }])
+      expect(sync.rotationNeeded).toBe(true)
+      // Removing without a new key is refused.
+      await expectFailure(
+        bob.api('POST', '/commit', {
+          generation: 0,
+          epoch: sync.epoch,
+          commit: opaque('x'),
+          handover: opaque('x'),
+          keyIndex: sync.keyIndex,
+          added: [],
+          removed: [carol.mdid],
+        }),
+        'bad_request',
+      )
+      await commitPending(bob)
+      expect((await alice.snapshot()).mls).toMatchObject({ keyIndex: 1, rotationNeeded: false })
+      await expectFailure(send(alice, channelId, 0, 'old key'), 'stale_epoch')
+      await send(alice, channelId, 1, 'after')
+      await expectFailure(carol.api('GET', `/c/${channelId}/messages`), 'forbidden')
+    })
+
+    it('keeps the history for good, pages through it and lets authors edit', async () => {
+      const h = await setup()
+      const { members, channelId } = await guildWith(h, 3)
+      const [alice, bob, carol] = members as [Member, Member, Member]
+      await commitPending(alice)
+      const sent: StoredMessage[] = []
+      for (let i = 0; i < 7; i++) sent.push(await send(i % 2 ? bob : alice, channelId, 0, `m${i}`))
+      expect(sent.map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6, 7])
+      await expectFailure(
+        alice.api('POST', `/c/${channelId}/messages`, {
+          keyIndex: 0,
+          msgId: sent[0]!.msgId,
+          data: opaque('dupe'),
         }),
         'conflict',
       )
 
-      let sync = await alice.api<SyncResponse>('POST', `/channels/${channelId}/sync`)
-      expect(sync.adds).toHaveLength(0)
-      expect(sync.missingKeyPackages).toEqual([bob.deviceId])
-      await bob.uploadKeyPackages(2)
-      sync = await alice.api<SyncResponse>('POST', `/channels/${channelId}/sync`)
-      expect(sync.adds).toEqual([
-        expect.objectContaining({
-          userId: bob.userId,
-          deviceId: bob.deviceId,
-          keyPackage: opaque(`kp-${bob.deviceId}-0`),
-        }),
-      ])
-
-      await expectFailure(
-        alice.api('POST', `/channels/${channelId}/commit`, {
-          generation: sync.generation,
-          epoch: sync.epoch + 1,
-          commit: opaque('c'),
-          welcome: opaque('w'),
-          added: [bob.deviceId],
-          removed: [],
-        }),
-        'stale_epoch',
+      // A member who joins later reads everything from the start.
+      const dave = await joinSpace(
+        await new Client(h).register(),
+        alice.spaceId,
+        await createInvite(alice),
       )
-      await expectFailure(
-        alice.api('POST', `/channels/${channelId}/commit`, {
-          generation: sync.generation,
-          epoch: sync.epoch,
-          commit: opaque('c'),
-          welcome: opaque('w'),
-          added: [randomId()],
-          removed: [],
-        }),
-        'bad_request',
-      )
-      const committed = await alice.api<{ seq: number; epoch: number }>(
-        'POST',
-        `/channels/${channelId}/commit`,
-        {
-          generation: sync.generation,
-          epoch: sync.epoch,
-          commit: opaque('commit-1'),
-          welcome: opaque('welcome-1'),
-          added: [bob.deviceId],
-          removed: [],
-        },
-      )
-      expect(committed.epoch).toBe(1)
-
-      const welcomes = await bob.api<{
-        welcomes: { id: number; channelId: string; data: string }[]
-      }>('GET', '/me/welcomes')
-      expect(welcomes.welcomes).toEqual([
-        expect.objectContaining({ channelId, data: opaque('welcome-1') }),
-      ])
-      await bob.api('DELETE', `/me/welcomes/${welcomes.welcomes[0]!.id}`)
-      expect((await bob.api<{ welcomes: unknown[] }>('GET', '/me/welcomes')).welcomes).toHaveLength(
-        0,
-      )
-
-      state = await bob.api<ChannelState>('GET', `/channels/${channelId}`)
-      expect(state).toMatchObject({ inGroup: true, epoch: 1, joinedSeq: committed.seq })
-
-      await expectFailure(
-        bob.api('POST', `/channels/${channelId}/messages`, {
-          generation: 0,
-          epoch: 0,
-          data: opaque('old'),
-        }),
-        'stale_epoch',
-      )
-      const m1 = await bob.api<{ seq: number }>('POST', `/channels/${channelId}/messages`, {
-        generation: 0,
-        epoch: 1,
-        data: opaque('ciphertext-from-bob'),
-      })
-      const m2 = await alice.api<{ seq: number }>('POST', `/channels/${channelId}/messages`, {
-        generation: 0,
-        epoch: 1,
-        data: opaque('ciphertext-from-alice'),
-      })
-      expect(m2.seq).toBe(m1.seq + 1)
-
-      const page = await bob.api<MessagesPage>('GET', `/channels/${channelId}/messages?after=0`)
-      expect(page.messages.map((m) => m.data)).toEqual([
-        opaque('ciphertext-from-bob'),
-        opaque('ciphertext-from-alice'),
-      ])
-      expect(page.messages[0]).toMatchObject({ senderUserId: bob.userId, kind: 'app' })
-      const alicePage = await alice.api<MessagesPage>(
+      const latest = await dave.api<MessagesPage>('GET', `/c/${channelId}/messages?limit=3`)
+      expect(latest.messages.map((m) => m.seq)).toEqual([5, 6, 7])
+      expect(latest.more).toBe(true)
+      const older = await dave.api<MessagesPage>(
         'GET',
-        `/channels/${channelId}/messages?after=0`,
+        `/c/${channelId}/messages?before=5&limit=10`,
       )
-      expect(alicePage.messages[0]).toMatchObject({ kind: 'commit', data: opaque('commit-1') })
-    })
-
-    it('blocks new messages until a removed member is removed from the group', async () => {
-      const h = await setup()
-      const { clients, guildId, channelId } = await groupWithAll(h, ['Alice', 'Bob', 'Carol'])
-      const [alice, bob, carol] = clients as [Client, Client, Client]
-      await alice.api('DELETE', `/guilds/${guildId}/members/${carol.userId}`)
+      expect(older.messages.map((m) => m.data)).toEqual(['m0', 'm1', 'm2', 'm3'].map(opaque))
+      expect(older.more).toBe(false)
+      const newer = await dave.api<MessagesPage>('GET', `/c/${channelId}/messages?after=6`)
+      expect(newer.messages.map((m) => m.seq)).toEqual([7])
+      expect(newer.messages[0]).toMatchObject({ memberId: alice.memberId, mdid: alice.mdid })
 
       await expectFailure(
-        alice.api('POST', `/channels/${channelId}/messages`, {
-          generation: 0,
-          epoch: 1,
-          data: opaque('x'),
-        }),
-        'sync_required',
-      )
-      const sync = await bob.api<SyncResponse>('POST', `/channels/${channelId}/sync`)
-      expect(sync.removes).toEqual([{ userId: carol.userId, deviceId: carol.deviceId }])
-      await bob.api('POST', `/channels/${channelId}/commit`, {
-        generation: 0,
-        epoch: 1,
-        commit: opaque('remove-carol'),
-        added: [],
-        removed: [carol.deviceId],
-      })
-      await alice.api('POST', `/channels/${channelId}/messages`, {
-        generation: 0,
-        epoch: 2,
-        data: opaque('after'),
-      })
-      await expectFailure(carol.api('GET', `/channels/${channelId}/messages?after=0`), 'forbidden')
-    })
-
-    it('holds new messages until a newly joined device is in the group', async () => {
-      const h = await setup()
-      const { clients, guildId, channelId } = await groupWithAll(h, ['Alice', 'Bob'])
-      const [alice] = clients as [Client, Client]
-      const carol = await new Client(h).register('Carol')
-      await carol.uploadKeyPackages()
-      const invite = await alice.api<{ code: string }>('POST', `/guilds/${guildId}/invites`, {
-        ttlSeconds: 3600,
-      })
-      await carol.api('POST', `/invites/${guildId}/${invite.code}`)
-
-      await expectFailure(
-        alice.api('POST', `/channels/${channelId}/messages`, {
-          generation: 0,
-          epoch: 1,
-          data: opaque('too early'),
-        }),
-        'sync_required',
-      )
-      const sync = await alice.api<SyncResponse>('POST', `/channels/${channelId}/sync`)
-      expect(sync.adds.map((a) => a.deviceId)).toEqual([carol.deviceId])
-      await alice.api('POST', `/channels/${channelId}/commit`, {
-        generation: 0,
-        epoch: 1,
-        commit: opaque('add-carol'),
-        welcome: opaque('welcome-carol'),
-        added: [carol.deviceId],
-        removed: [],
-      })
-      await alice.api('POST', `/channels/${channelId}/messages`, {
-        generation: 0,
-        epoch: 2,
-        data: opaque('now everyone can read it'),
-      })
-
-      // A device without key packages cannot be added yet and must not block the channel.
-      const dave = await new Client(h).register('Dave')
-      await dave.api('POST', `/invites/${guildId}/${invite.code}`)
-      const syncDave = await alice.api<SyncResponse>('POST', `/channels/${channelId}/sync`)
-      expect(syncDave.missingKeyPackages).toEqual([dave.deviceId])
-      await alice.api('POST', `/channels/${channelId}/messages`, {
-        generation: 0,
-        epoch: 2,
-        data: opaque('dave is skipped for now'),
-      })
-    })
-
-    it('only lets authors delete their messages and prunes fetched ciphertexts', async () => {
-      const h = await setup()
-      const { clients, channelId } = await groupWithAll(h, ['Alice', 'Bob'])
-      const [alice, bob] = clients as [Client, Client]
-      const { seq } = await alice.api<{ seq: number }>('POST', `/channels/${channelId}/messages`, {
-        generation: 0,
-        epoch: 1,
-        data: opaque('to-delete'),
-      })
-      await expectFailure(bob.api('DELETE', `/channels/${channelId}/messages/${seq}`), 'forbidden')
-      await alice.api('DELETE', `/channels/${channelId}/messages/${seq}`)
-      const page = await bob.api<MessagesPage>('GET', `/channels/${channelId}/messages?after=0`)
-      expect(page.messages.find((m) => m.seq === seq)).toBeUndefined()
-
-      const kept = await alice.api<{ seq: number }>('POST', `/channels/${channelId}/messages`, {
-        generation: 0,
-        epoch: 1,
-        data: opaque('kept'),
-      })
-      await alice.api('POST', `/channels/${channelId}/ack`, { seq: kept.seq })
-      expect(
-        (await bob.api<MessagesPage>('GET', `/channels/${channelId}/messages?after=0`)).messages,
-      ).toHaveLength(1)
-      await bob.api('POST', `/channels/${channelId}/ack`, { seq: kept.seq })
-      expect(
-        (await bob.api<MessagesPage>('GET', `/channels/${channelId}/messages?after=0`)).messages,
-      ).toHaveLength(0)
-    })
-
-    it('starts a new group generation for a ciphersuite change', async () => {
-      const h = await setup()
-      const { clients, channelId } = await groupWithAll(h, ['Alice', 'Bob'])
-      const [alice, bob] = clients as [Client, Client]
-      await expectFailure(
-        bob.api('POST', `/channels/${channelId}/reset`, {
-          ciphersuite: 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519',
-        }),
+        bob.api('PUT', `/c/${channelId}/messages/1`, { keyIndex: 0, data: opaque('hijack') }),
         'forbidden',
       )
-      const state = await alice.api<ChannelState>('POST', `/channels/${channelId}/reset`, {
-        ciphersuite: 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519',
-      })
-      expect(state).toMatchObject({
-        generation: 1,
-        initialized: false,
-        ciphersuite: 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519',
-      })
+      await alice.api('PUT', `/c/${channelId}/messages/1`, { keyIndex: 0, data: opaque('m0 v2') })
+      const edited = await bob.api<MessagesPage>('GET', `/c/${channelId}/messages?before=2`)
+      expect(edited.messages[0]).toMatchObject({ data: opaque('m0 v2') })
+      expect(edited.messages[0]!.editedTs).not.toBeNull()
+
+      await expectFailure(carol.api('DELETE', `/c/${channelId}/messages/2`), 'forbidden')
+      await bob.api('DELETE', `/c/${channelId}/messages/2`)
+      await alice.api('DELETE', `/c/${channelId}/messages/4`)
+      const rest = await carol.api<MessagesPage>('GET', `/c/${channelId}/messages?after=0`)
+      expect(rest.messages.map((m) => m.seq)).toEqual([1, 3, 5, 6, 7])
     })
 
-    it('creates direct messages only between people who share a server', async () => {
+    it('lets another device of a member join with the member secret and send right away', async () => {
       const h = await setup()
-      const { clients } = await guildWithMembers(h, ['Alice', 'Bob'])
-      const [alice, bob] = clients as [Client, Client]
-      const stranger = await new Client(h).register('Stranger')
-      await expectFailure(alice.api('POST', '/dms', { userId: stranger.userId }), 'forbidden')
-      const { channelId } = await alice.api<{ channelId: string }>('POST', '/dms', {
-        userId: bob.userId,
+      const { members, channelId, spaceId } = await guildWith(h, 2)
+      const [alice, bob] = members as [Member, Member]
+      await commitPending(alice)
+      const laptop = deviceRegistration()
+      await expectFailure(
+        bob.client.api('POST', `/s/${spaceId}/devices`, {
+          memberId: bob.memberId,
+          secret: secret(),
+          device: laptop,
+        }),
+        'unauthorized',
+      )
+      // With the right secret, an unregistered device learns that only the device is missing.
+      await expectFailure(
+        new Member(bob.client, spaceId, bob.memberId, laptop.mdid, bob.memberSecret).auth(),
+        'forbidden',
+      )
+      await bob.client.api('POST', `/s/${spaceId}/devices`, {
+        memberId: bob.memberId,
+        secret: bob.memberSecret,
+        device: laptop,
       })
-      const again = await bob.api<{ channelId: string }>('POST', '/dms', { userId: alice.userId })
-      expect(again.channelId).toBe(channelId)
-      expect((await bob.api<MeResponse>('GET', '/me')).dms).toEqual([
-        { channelId, peerId: alice.userId, peerName: 'Alice' },
-      ])
-      await expectFailure(stranger.api('GET', `/channels/${channelId}`), 'forbidden')
-      const state = await bob.api<ChannelState>('GET', `/channels/${channelId}`)
-      expect(state.kind).toBe('dm')
+      const bob2 = await new Member(
+        bob.client,
+        spaceId,
+        bob.memberId,
+        laptop.mdid,
+        bob.memberSecret,
+      ).auth()
+      await send(bob2, channelId, 0, 'from the laptop')
+      expect((await bob2.snapshot()).mls).toMatchObject({ inGroup: false, pendingAdds: 1 })
+      const sync = await alice.api<SyncResponse>('POST', '/sync')
+      expect(sync.adds.map((a) => a.mdid)).toEqual([laptop.mdid])
+
+      // A member removes their own lost device; that requires a new space key as well.
+      await expectFailure(alice.api('DELETE', `/devices/${laptop.mdid}`), 'forbidden')
+      await bob.api('DELETE', `/devices/${laptop.mdid}`)
+      await expectFailure(bob2.snapshot(), 'forbidden')
+      await expectFailure(bob2.auth(), 'forbidden')
+      await expectFailure(
+        bob.client.api('POST', `/s/${spaceId}/devices`, {
+          memberId: bob.memberId,
+          secret: bob.memberSecret,
+          device: laptop,
+        }),
+        'conflict',
+      )
+      expect((await alice.snapshot()).mls.rotationNeeded).toBe(true)
+      await bob.api('PUT', '/secret', { secretHash: await hashSecret(secret()) })
+      await expectFailure(bob.auth(), 'unauthorized')
     })
 
-    it('links a second device with a one-time secret and revokes it again', async () => {
+    it('creates direct messages with a one-time secret and delivers mailbox items privately', async () => {
       const h = await setup()
-      const alice = await new Client(h).register('Alice')
-      const secret = randomId(32)
-      const secretHash = await linkHash(secret)
-      const { linkId } = await alice.api<{ linkId: string }>('POST', '/me/links', { secretHash })
+      const { members } = await guildWith(h, 3)
+      const [alice, bob, carol] = members as [Member, Member, Member]
+      const joinSecret = secret()
+      const { owner: aliceDm, spaceId: dmId } = await createSpace(alice.client, 'dm', {
+        joinSecretHash: await hashSecret(joinSecret),
+      })
+      await expectFailure(aliceDm.api('POST', '/invites', {}), 'bad_request')
+
+      await alice.api('POST', '/mailbox', { to: bob.memberId, data: opaque('sealed dm invite') })
+      await expectFailure(
+        alice.api('POST', '/mailbox', { to: randomId(), data: opaque('x') }),
+        'not_found',
+      )
+      expect((await carol.api<{ items: MailboxItem[] }>('GET', '/mailbox')).items).toEqual([])
+      const inbox = await bob.api<{ items: MailboxItem[] }>('GET', '/mailbox')
+      expect(inbox.items.map((i) => i.data)).toEqual([opaque('sealed dm invite')])
+      await bob.api('DELETE', `/mailbox/${inbox.items[0]!.id}`)
+      expect((await bob.api<{ items: MailboxItem[] }>('GET', '/mailbox')).items).toEqual([])
+
+      const join = async (client: Client, s: string) => {
+        const memberSecret = secret()
+        const member = await memberRegistration(memberSecret)
+        const device = deviceRegistration()
+        await client.api('POST', `/s/${dmId}/join`, {
+          ...(await client.ticket(dmId)),
+          joinSecret: s,
+          member,
+          device,
+          proof: secret(),
+        })
+        return new Member(client, dmId, member.memberId, device.mdid, memberSecret).auth()
+      }
+      await expectFailure(join(carol.client, secret()), 'not_found')
+      const bobDm = await join(bob.client, joinSecret)
+      await expectFailure(join(carol.client, joinSecret), 'not_found')
+      const snap = await bobDm.snapshot()
+      expect(snap.kind).toBe('dm')
+      expect(snap.members.map((m) => m.memberId)).toEqual([aliceDm.memberId, bobDm.memberId])
+      // Pseudonyms differ between the guild and the direct message.
+      expect(bobDm.memberId).not.toBe(bob.memberId)
+    })
+
+    it('links a second device with a one-time link and passes the sealed account key', async () => {
+      const h = await setup()
+      const alice = await new Client(h).register()
+      const proof = secret()
+      const { linkId } = await alice.api<{ linkId: string }>('POST', '/account/links', {
+        proofHash: await hashSecret(proof),
+        transfer: opaque('sealed account key'),
+      })
 
       const phone = new Client(h)
+      const linkBody = { accountId: alice.accountId, linkId }
       await expectFailure(
-        phone.api('POST', '/link/options', { userId: alice.userId, linkId, secret: randomId(32) }),
+        phone.api('POST', '/account/link/options', { ...linkBody, proof: secret() }),
         'not_found',
       )
       const { token, options } = await phone.api<{ token: string; options: { challenge: string } }>(
         'POST',
-        '/link/options',
-        { userId: alice.userId, linkId, secret },
+        '/account/link/options',
+        { ...linkBody, proof },
       )
-      await phone.api('POST', '/link/verify', {
-        userId: alice.userId,
-        linkId,
-        secret,
-        token,
-        response: fakeRegistrationResponse(options.challenge),
-        deviceLabel: 'Phone',
-      })
-      const me = await phone.api<MeResponse>('GET', '/me')
-      expect(me.userId).toBe(alice.userId)
-      expect(me.devices).toHaveLength(2)
-
+      const linked = await phone.api<{ deviceId: string; transfer: string }>(
+        'POST',
+        '/account/link/verify',
+        { ...linkBody, proof, token, response: fakeRegistrationResponse(options.challenge) },
+      )
+      expect(linked.transfer).toBe(opaque('sealed account key'))
+      const account = await phone.api<AccountResponse>('GET', '/account')
+      expect(account.devices).toHaveLength(2)
       await expectFailure(
-        new Client(h).api('POST', '/link/options', { userId: alice.userId, linkId, secret }),
+        new Client(h).api('POST', '/account/link/options', { ...linkBody, proof }),
         'not_found',
       )
-      await alice.api('DELETE', `/me/devices/${me.deviceId}`)
-      await expectFailure(phone.api('GET', '/me'), 'unauthorized')
-    })
 
-    it('deletes an account with its memberships and sessions', async () => {
-      const h = await setup()
-      const { clients, guildId } = await guildWithMembers(h, ['Alice', 'Bob'])
-      const [alice, bob] = clients as [Client, Client]
-      await bob.api('DELETE', '/me')
-      await expectFailure(bob.api('GET', '/me'), 'unauthorized')
-      const snap = await alice.api<GuildSnapshot>('GET', `/guilds/${guildId}`)
-      expect(snap.members.map((m) => m.userId)).toEqual([alice.userId])
-
-      await alice.api('DELETE', '/me')
-      const carol = await new Client(h).register('Carol')
-      await expectFailure(carol.api('GET', `/guilds/${guildId}`), 'not_found')
-    })
-
-    it('pushes channel events to connected guild members', async () => {
-      const h = await setup()
-      const { clients, guildId, channelId } = await groupWithAll(h, ['Alice', 'Bob'])
-      const [alice, bob] = clients as [Client, Client]
-      const socket = await bob.socket(`/ws/guild/${guildId}`)
-      const userSocket = await bob.socket('/ws/user')
-      await alice.api('POST', `/channels/${channelId}/messages`, {
-        generation: 0,
-        epoch: 1,
-        data: opaque('live'),
+      // A signed-in device without the key claims it through a fresh link.
+      const proof2 = secret()
+      const link2 = await alice.api<{ linkId: string }>('POST', '/account/links', {
+        proofHash: await hashSecret(proof2),
+        transfer: opaque('again'),
       })
-      const event = await socket.next((e) => e.type === 'channel')
-      expect(event).toMatchObject({ type: 'channel', channelId, event: { kind: 'message' } })
+      await expectFailure(
+        phone.api('POST', `/account/links/${link2.linkId}/claim`, { proof: secret() }),
+        'not_found',
+      )
+      const claimed = await phone.api<{ transfer: string }>(
+        'POST',
+        `/account/links/${link2.linkId}/claim`,
+        { proof: proof2 },
+      )
+      expect(claimed.transfer).toBe(opaque('again'))
 
-      await alice.api('PATCH', `/guilds/${guildId}`, { name: 'Neu' })
-      await userSocket.next((e) => e.type === 'guild_changed')
+      await alice.api('DELETE', `/account/devices/${linked.deviceId}`)
+      await expectFailure(phone.api('GET', '/account'), 'unauthorized')
+    })
+
+    it('deletes an account and its sessions', async () => {
+      const h = await setup()
+      const alice = await new Client(h).register()
+      await alice.api('DELETE', '/account')
+      await expectFailure(alice.api('GET', '/account'), 'unauthorized')
+      await expectFailure(alice.login(true), 'unauthorized')
+    })
+
+    it('pushes space events to connected members and account events to devices', async () => {
+      const h = await setup()
+      const { members, channelId } = await guildWith(h, 2)
+      const [alice, bob] = members as [Member, Member]
+      await commitPending(alice)
+      const socket = await bob.socket()
+      const accountSocket = await bob.client.socket('/account/ws')
+      await send(alice, channelId, 0, 'live')
+      const event = (await socket.next((e) => e.type === 'message')) as Extract<
+        SpaceEvent,
+        { type: 'message' }
+      >
+      expect(event).toMatchObject({ channelId, message: { data: opaque('live') } })
+
+      await alice.api('PATCH', '', { name: opaque('neu') })
+      await socket.next((e) => e.type === 'space_changed')
+      await bob.client.api('PUT', `/account/keyring/${randomId()}`, {
+        version: 0,
+        data: opaque('x'),
+      })
+      await accountSocket.next((e) => e.type === 'keyring_changed')
+
+      await alice.api('POST', '/mailbox', { to: bob.memberId, data: opaque('for bob') })
+      await socket.next((e) => e.type === 'mailbox')
+
+      await alice.api('DELETE', `/members/${bob.memberId}`)
+      await socket.next((e) => e.type === 'space_removed')
       socket.close()
-      userSocket.close()
+      accountSocket.close()
 
-      const stranger = await new Client(h).register('Stranger')
-      await expect(stranger.socket(`/ws/guild/${guildId}`)).rejects.toThrow()
+      const stranger = await new Client(h).register()
+      await expect(stranger.socket(`/s/${alice.spaceId}/ws?token=${bob.token}`)).rejects.toThrow()
+      await expect(stranger.socket(`/s/${alice.spaceId}/ws`)).rejects.toThrow()
     })
 
     it('runs calls through the media interface and counts usage', async () => {
       const h = await setup()
-      const { clients, guildId } = await guildWithMembers(h, ['Alice', 'Bob'])
-      const [alice, bob] = clients as [Client, Client]
-      const { channelId } = await alice.api<{ channelId: string }>(
+      const { members } = await guildWith(h, 2)
+      const [alice, bob] = members as [Member, Member]
+      const voice = randomId()
+      await alice.api('POST', '/channels', { id: voice, kind: 'voice', name: opaque('Lesesaal') })
+      const stranger = await createSpace(await new Client(h).register())
+      const res = await stranger.owner.client.raw(
         'POST',
-        `/guilds/${guildId}/channels`,
+        `/s/${alice.spaceId}/c/${voice}/call/join`,
+        undefined,
         {
-          name: 'Lesesaal',
-          kind: 'voice',
+          Authorization: `Bearer ${stranger.owner.token}`,
         },
       )
-      const stranger = await new Client(h).register('Stranger')
-      await expectFailure(stranger.api('POST', `/calls/${channelId}/join`), 'forbidden')
+      expect(res.status).toBe(401)
 
-      const aj = await alice.api<{ sessionId: string; participants: unknown[] }>(
-        'POST',
-        `/calls/${channelId}/join`,
-      )
+      const aj = await alice.api<{ participants: unknown[] }>('POST', `/c/${voice}/call/join`)
       expect(aj.participants).toHaveLength(1)
-      await alice.api('POST', `/calls/${channelId}/push`, {
+      await alice.api('POST', `/c/${voice}/call/push`, {
         sdp: 'v=0 offer',
         tracks: [{ mid: '0', kind: 'audio' }],
       })
-      await bob.api('POST', `/calls/${channelId}/join`)
+      await bob.api('POST', `/c/${voice}/call/join`)
       await expectFailure(
-        bob.api('POST', `/calls/${channelId}/pull`, {
-          tracks: [{ deviceId: alice.deviceId, kind: 'video' }],
-        }),
+        bob.api('POST', `/c/${voice}/call/pull`, { tracks: [{ mdid: alice.mdid, kind: 'video' }] }),
         'not_found',
       )
-      const pulled = await bob.api<{ tracks: { deviceId: string; kind: string }[] }>(
+      const pulled = await bob.api<{ tracks: { mdid: string; kind: string }[] }>(
         'POST',
-        `/calls/${channelId}/pull`,
-        { tracks: [{ deviceId: alice.deviceId, kind: 'audio' }] },
+        `/c/${voice}/call/pull`,
+        { tracks: [{ mdid: alice.mdid, kind: 'audio' }] },
       )
-      expect(pulled.tracks).toEqual([
-        expect.objectContaining({ deviceId: alice.deviceId, kind: 'audio' }),
-      ])
-      await bob.api('POST', `/calls/${channelId}/state`, {
-        muted: true,
-        camera: false,
-        screen: false,
-      })
-      const hb = await bob.api<{ budgetExceeded: boolean }>('POST', `/calls/${channelId}/heartbeat`)
+      expect(pulled.tracks).toEqual([expect.objectContaining({ mdid: alice.mdid, kind: 'audio' })])
+      await bob.api('POST', `/c/${voice}/call/state`, { muted: true, camera: false, screen: false })
+      const hb = await bob.api<{ budgetExceeded: boolean }>('POST', `/c/${voice}/call/heartbeat`)
       expect(hb.budgetExceeded).toBe(false)
-      const snap = await alice.api<GuildSnapshot>('GET', `/guilds/${guildId}`)
-      expect(snap.calls[channelId]).toEqual([
-        expect.objectContaining({ userId: alice.userId, tracks: ['audio'] }),
-        expect.objectContaining({ userId: bob.userId, muted: true }),
+      const snap = await alice.snapshot()
+      expect(snap.calls[voice]).toEqual([
+        expect.objectContaining({ memberId: alice.memberId, tracks: ['audio'] }),
+        expect.objectContaining({ memberId: bob.memberId, muted: true }),
       ])
-      await bob.api('POST', `/calls/${channelId}/leave`)
-      await alice.api('POST', `/calls/${channelId}/leave`)
-      const after = await alice.api<GuildSnapshot>('GET', `/guilds/${guildId}`)
-      expect(after.calls[channelId]).toBeUndefined()
+      await bob.api('POST', `/c/${voice}/call/leave`)
+      await alice.api('POST', `/c/${voice}/call/leave`)
+      expect((await alice.snapshot()).calls[voice]).toBeUndefined()
     })
 
     it('rate limits sign-up attempts per network', async () => {
@@ -704,19 +922,28 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       const ip = `192.168.${Math.floor(Math.random() * 250)}.7`
       let limited = false
       for (let i = 0; i < 30 && !limited; i++) {
-        const res = await h.fetch('/api/v1/auth/login/options', { method: 'POST', body: {}, ip })
+        const res = await h.fetch('/api/v2/account/login/options', { method: 'POST', body: {}, ip })
         limited = res.status === 429
       }
       expect(limited).toBe(true)
     })
-  })
-}
 
-async function linkHash(secret: string): Promise<string> {
-  const prefix = utf8('exedra link v1')
-  const bytes = fromBase64Url(secret)
-  const all = new Uint8Array(prefix.length + bytes.length)
-  all.set(prefix)
-  all.set(bytes, prefix.length)
-  return toBase64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', all)))
+    it('lets members sign in to many spaces from one network, but limits wrong secrets', async () => {
+      const h = await setup()
+      const { members, spaceId } = await guildWith(h, 1)
+      const [owner] = members as [Member]
+      const ip = `192.168.${Math.floor(Math.random() * 250)}.9`
+      const attempt = (secret: string) =>
+        h.fetch(`/api/v2/s/${spaceId}/auth`, {
+          method: 'POST',
+          body: { memberId: owner.memberId, secret, mdid: owner.mdid },
+          ip,
+        })
+      for (let i = 0; i < 40; i++) expect((await attempt(owner.memberSecret)).status).toBe(200)
+      let limited = false
+      for (let i = 0; i < 30 && !limited; i++) limited = (await attempt(secret())).status === 429
+      expect(limited).toBe(true)
+      expect((await attempt(owner.memberSecret)).status).toBe(429)
+    })
+  })
 }

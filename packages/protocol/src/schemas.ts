@@ -4,25 +4,37 @@ import { z } from 'zod'
 // CSP violation report on every page load.
 z.config({ jitless: true })
 
-export const PROTOCOL_VERSION = 1 as const
+export const PROTOCOL_VERSION = 2 as const
 export const API_PREFIX = `/api/v${PROTOCOL_VERSION}`
+/** Account endpoints live below this path, which is also the path of the session cookie. */
+export const ACCOUNT_PREFIX = `${API_PREFIX}/account`
 
 export const LIMITS = {
   displayName: 64,
   guildName: 64,
   channelName: 64,
   deviceLabel: 80,
-  channelsPerGuild: 50,
+  /** Encrypted names, labels and invite previews. */
+  sealedNameBytes: 1024,
+  sealedProfileBytes: 2048,
+  publicKeyBytes: 4096,
+  wrappedKeyBytes: 512,
+  keyringItems: 1000,
+  keyringItemBytes: 64 * 1024,
+  channelsPerSpace: 50,
   membersPerGuild: 200,
-  guildsPerUser: 100,
+  spacesPerAccountPerDay: 50,
   keyPackagesPerUpload: 40,
   keyPackagesPerDevice: 100,
   keyPackageBytes: 8 * 1024,
-  applicationMessageBytes: 64 * 1024,
+  messageBytes: 64 * 1024,
   commitBytes: 1024 * 1024,
   welcomeBytes: 1024 * 1024,
+  handoverBytes: 256 * 1024,
+  mailboxBytes: 32 * 1024,
+  mailboxItemsPerMember: 100,
   messagesPerPage: 200,
-  devicesPerUser: 10,
+  devicesPerAccount: 10,
   callParticipants: 8,
   sdpBytes: 64 * 1024,
 } as const
@@ -49,6 +61,9 @@ export const Bytes = (maxBytes: number) =>
     .regex(b64u)
     .max(Math.ceil((maxBytes * 4) / 3) + 4)
 
+/** A 32-byte random value or hash in base64url. */
+export const Secret = Bytes(32).min(40)
+
 const cleanText = (max: number) =>
   z
     .string()
@@ -67,24 +82,38 @@ export const DeviceLabel = cleanText(LIMITS.deviceLabel)
 export const Ciphersuite = z.enum(CIPHERSUITES)
 export const Role = z.enum(['owner', 'admin', 'member'])
 export type Role = z.infer<typeof Role>
+export const SpaceKind = z.enum(['guild', 'dm'])
+export type SpaceKind = z.infer<typeof SpaceKind>
 export const ChannelKind = z.enum(['text', 'voice'])
 export type ChannelKind = z.infer<typeof ChannelKind>
 export const Seq = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
 export const Epoch = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
 export const Generation = z.number().int().min(0).max(1_000_000)
+export const KeyIndex = z.number().int().min(0).max(1_000_000)
+
+const SealedName = Bytes(LIMITS.sealedNameBytes).min(1)
+const SealedProfile = Bytes(LIMITS.sealedProfileBytes).min(1)
+const PublicKey = Bytes(LIMITS.publicKeyBytes).min(1)
 
 /** WebAuthn JSON payloads are checked structurally here and cryptographically by the verifier. */
 const WebAuthnJson = z
   .object({ id: z.string().max(1024), rawId: z.string().max(1024), type: z.literal('public-key') })
   .passthrough()
 
-// ---------- Auth ----------
+// ---------- Account ----------
 
-export const RegisterOptionsRequest = z.object({ displayName: DisplayName })
+export const KeyringWrite = z.object({ id: Id, data: Bytes(LIMITS.keyringItemBytes).min(1) })
+
+export const RegisterOptionsRequest = z.object({
+  /** Only used for the passkey prompt. The server does not store it. */
+  passkeyName: DisplayName,
+})
 export const RegisterVerifyRequest = z.object({
   token: z.string().max(4096),
   response: WebAuthnJson,
-  deviceLabel: DeviceLabel,
+  deviceLabel: SealedName,
+  wrappedKey: Bytes(LIMITS.wrappedKeyBytes).min(1).optional(),
+  keyring: z.array(KeyringWrite).min(1).max(4),
 })
 export const LoginOptionsRequest = z.object({}).strict()
 export const LoginVerifyRequest = z.object({
@@ -92,48 +121,113 @@ export const LoginVerifyRequest = z.object({
   response: WebAuthnJson,
   /** The device this browser already is, if it kept its local keys. Otherwise a new device is created. */
   deviceId: Id.optional(),
-  deviceLabel: DeviceLabel,
 })
-export const LinkCreateRequest = z.object({ secretHash: Bytes(32).min(40) })
-export const LinkOptionsRequest = z.object({ userId: Id, linkId: Id, secret: Bytes(32).min(40) })
+export const WrappedKeyRequest = z.object({ data: Bytes(LIMITS.wrappedKeyBytes).min(1) })
+export const DeviceLabelRequest = z.object({ label: SealedName })
+export const KeyringPutRequest = z.object({
+  /** The version the client last read; 0 creates the item. */
+  version: z.number().int().min(0),
+  data: Bytes(LIMITS.keyringItemBytes).min(1),
+})
+export const LinkCreateRequest = z.object({
+  proofHash: Secret,
+  transfer: Bytes(LIMITS.wrappedKeyBytes).min(1),
+})
+export const LinkOptionsRequest = z.object({ accountId: Id, linkId: Id, proof: Secret })
 export const LinkVerifyRequest = z.object({
-  userId: Id,
+  accountId: Id,
   linkId: Id,
-  secret: Bytes(32).min(40),
+  proof: Secret,
   token: z.string().max(4096),
   response: WebAuthnJson,
-  deviceLabel: DeviceLabel,
+})
+export const LinkClaimRequest = z.object({ proof: Secret })
+
+// ---------- Spaces ----------
+
+export const KeyPackageItem = z.object({
+  ciphersuite: Ciphersuite,
+  data: Bytes(LIMITS.keyPackageBytes),
+  lastResort: z.boolean(),
 })
 
-// ---------- Account ----------
+export const MemberRegistration = z.object({
+  memberId: Id,
+  secretHash: Secret,
+  signingKey: PublicKey,
+  mailboxKey: PublicKey,
+  /** Signature by the signing key over the mailbox key. */
+  keySig: Bytes(128).min(1),
+  /** Missing while a new member has not received the space keys yet. */
+  profile: SealedProfile.optional(),
+})
+export type MemberRegistration = z.infer<typeof MemberRegistration>
 
-export const UpdateProfileRequest = z.object({ displayName: DisplayName })
+export const DeviceRegistration = z.object({
+  mdid: Id,
+  signatureKey: PublicKey,
+  /** Signature by the member key over this device key. */
+  cert: Bytes(128).min(1),
+  keyPackages: z.array(KeyPackageItem).min(1).max(LIMITS.keyPackagesPerUpload),
+})
+export type DeviceRegistration = z.infer<typeof DeviceRegistration>
+
+export const NewChannel = z.object({ id: Id, kind: ChannelKind, name: SealedName.optional() })
+
+export const CreateSpaceRequest = z.object({
+  ticket: z.string().max(1024),
+  nonce: Secret,
+  ciphersuite: Ciphersuite,
+  kind: SpaceKind,
+  name: SealedName.optional(),
+  member: MemberRegistration,
+  device: DeviceRegistration,
+  channels: z.array(NewChannel).min(1).max(10),
+  /** Direct messages: hash of the one-time secret the second person joins with. */
+  joinSecretHash: Secret.optional(),
+})
+export const SpaceAuthRequest = z.object({ memberId: Id, secret: Secret, mdid: Id })
+export const RegisterDeviceRequest = z.object({
+  memberId: Id,
+  secret: Secret,
+  device: DeviceRegistration,
+})
+export const AcceptInviteRequest = z.object({
+  ticket: z.string().max(1024),
+  nonce: Secret,
+  member: MemberRegistration,
+  device: DeviceRegistration,
+  proof: Secret,
+})
+export const JoinDmRequest = z.object({
+  ticket: z.string().max(1024),
+  nonce: Secret,
+  joinSecret: Secret,
+  member: MemberRegistration,
+  device: DeviceRegistration,
+  proof: Secret,
+})
+export const SpaceTicketRequest = z.object({ commitment: Secret })
+export const RenameSpaceRequest = z.object({ name: SealedName })
+export const ProfileRequest = z.object({ profile: SealedProfile })
+export const RotateSecretRequest = z.object({ secretHash: Secret })
 export const KeyPackageUpload = z.object({
-  keyPackages: z
-    .array(
-      z.object({
-        ciphersuite: Ciphersuite,
-        data: Bytes(LIMITS.keyPackageBytes),
-        lastResort: z.boolean(),
-      }),
-    )
-    .min(1)
-    .max(LIMITS.keyPackagesPerUpload),
+  keyPackages: z.array(KeyPackageItem).min(1).max(LIMITS.keyPackagesPerUpload),
+  /** Drops this device's earlier packages, for a device that lost its local group state. */
+  replace: z.boolean().optional(),
 })
-
-// ---------- Guilds ----------
-
-export const CreateGuildRequest = z.object({ name: GuildName, firstChannelName: ChannelName })
-export const RenameGuildRequest = z.object({ name: GuildName })
-export const CreateChannelRequest = z.object({ name: ChannelName, kind: ChannelKind })
-export const RenameChannelRequest = z.object({ name: ChannelName })
+export const MailboxPostRequest = z.object({ to: Id, data: Bytes(LIMITS.mailboxBytes).min(1) })
+export const CreateChannelRequest = NewChannel.extend({ name: SealedName })
+export const RenameChannelRequest = z.object({ name: SealedName })
 export const CreateInviteRequest = z.object({
+  codeHash: Secret,
   ttlSeconds: z.union([z.literal(3600), z.literal(86400), z.literal(604800)]),
+  preview: SealedName,
+  sealedKey: z.object({ keyIndex: KeyIndex, data: Bytes(256).min(1) }),
 })
 export const SetRoleRequest = z.object({ role: z.enum(['admin', 'member']) })
-export const CreateDmRequest = z.object({ userId: Id })
 
-// ---------- Channels / MLS transport ----------
+// ---------- MLS transport ----------
 
 export const InitGroupRequest = z.object({ generation: Generation, ciphersuite: Ciphersuite })
 export const CommitRequest = z.object({
@@ -141,16 +235,26 @@ export const CommitRequest = z.object({
   epoch: Epoch,
   commit: Bytes(LIMITS.commitBytes),
   welcome: Bytes(LIMITS.welcomeBytes).optional(),
-  added: z.array(Id).max(LIMITS.membersPerGuild * LIMITS.devicesPerUser),
-  removed: z.array(Id).max(LIMITS.membersPerGuild * LIMITS.devicesPerUser),
+  /** MLS application message in the new epoch that carries every space key. */
+  handover: Bytes(LIMITS.handoverBytes).min(1),
+  /** Index of the newest space key after this commit. */
+  keyIndex: KeyIndex,
+  added: z.array(Id).max(LIMITS.membersPerGuild * LIMITS.devicesPerAccount),
+  removed: z.array(Id).max(LIMITS.membersPerGuild * LIMITS.devicesPerAccount),
 })
-export const SendMessageRequest = z.object({
-  generation: Generation,
-  epoch: Epoch,
-  data: Bytes(LIMITS.applicationMessageBytes),
-})
-export const AckRequest = z.object({ seq: Seq })
 export const ResetGroupRequest = z.object({ ciphersuite: Ciphersuite })
+
+// ---------- Messages ----------
+
+export const SendMessageRequest = z.object({
+  keyIndex: KeyIndex,
+  msgId: Id,
+  data: Bytes(LIMITS.messageBytes).min(1),
+})
+export const EditMessageRequest = z.object({
+  keyIndex: KeyIndex,
+  data: Bytes(LIMITS.messageBytes).min(1),
+})
 
 // ---------- Calls ----------
 
@@ -168,7 +272,7 @@ export const PushTracksRequest = z.object({
 })
 export const PullTracksRequest = z.object({
   tracks: z
-    .array(z.object({ deviceId: Id, kind: TrackKind }))
+    .array(z.object({ mdid: Id, kind: TrackKind }))
     .min(1)
     .max(LIMITS.callParticipants * 3),
 })
