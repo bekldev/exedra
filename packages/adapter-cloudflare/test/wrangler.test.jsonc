@@ -7,7 +7,7 @@
     "bindings": [
       { "name": "ACCOUNT", "class_name": "AccountDO" },
       { "name": "SPACE", "class_name": "SpaceDO" },
-      { "name": "CHANNEL", "class_name": "ChannelStoreDO" },
+      { "name": "CHANNEL_STORE", "class_name": "ChannelStoreDO" },
       { "name": "USAGE", "class_name": "UsageDO" },
       { "name": "LIMITER", "class_name": "LimiterDO" },
     ],

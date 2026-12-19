@@ -26,7 +26,7 @@ import { createRealtimeMedia } from './realtime.ts'
 export interface Env {
   ACCOUNT: DurableObjectNamespace<ActorObject>
   SPACE: DurableObjectNamespace<ActorObject>
-  CHANNEL: DurableObjectNamespace<ActorObject>
+  CHANNEL_STORE: DurableObjectNamespace<ActorObject>
   USAGE: DurableObjectNamespace<ActorObject>
   LIMITER: DurableObjectNamespace<ActorObject>
   ASSETS?: Fetcher
@@ -151,7 +151,7 @@ function directoryFor(env: Env): Directory {
   return {
     account: (id) => get(env.ACCOUNT, id),
     space: (id) => get(env.SPACE, id),
-    channel: (id) => get(env.CHANNEL, id),
+    channel: (id) => get(env.CHANNEL_STORE, id),
     usage: () => get(env.USAGE, 'global'),
     limiter: (key) => get(env.LIMITER, key),
   }

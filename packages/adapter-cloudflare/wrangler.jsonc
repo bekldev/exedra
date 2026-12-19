@@ -17,7 +17,7 @@
     "bindings": [
       { "name": "ACCOUNT", "class_name": "AccountDO" },
       { "name": "SPACE", "class_name": "SpaceDO" },
-      { "name": "CHANNEL", "class_name": "ChannelStoreDO" },
+      { "name": "CHANNEL_STORE", "class_name": "ChannelStoreDO" },
       { "name": "USAGE", "class_name": "UsageDO" },
       { "name": "LIMITER", "class_name": "LimiterDO" },
     ],
@@ -29,6 +29,8 @@
     },
     // Protocol v2 (pseudonymous spaces and lasting history). Deleting the v1 classes erases
     // all of their accounts, guilds and messages.
+    // Cloudflare refuses to delete a class while the deployed version's binding name is still in
+    // use, so a replacement class also needs a new binding name (CHANNEL became CHANNEL_STORE).
     {
       "tag": "v2",
       "deleted_classes": ["UserDO", "GuildDO", "ChannelDO"],
@@ -46,7 +48,7 @@
         "bindings": [
           { "name": "ACCOUNT", "class_name": "AccountDO" },
           { "name": "SPACE", "class_name": "SpaceDO" },
-          { "name": "CHANNEL", "class_name": "ChannelStoreDO" },
+          { "name": "CHANNEL_STORE", "class_name": "ChannelStoreDO" },
           { "name": "USAGE", "class_name": "UsageDO" },
           { "name": "LIMITER", "class_name": "LimiterDO" },
         ],
@@ -59,7 +61,7 @@
         "bindings": [
           { "name": "ACCOUNT", "class_name": "AccountDO" },
           { "name": "SPACE", "class_name": "SpaceDO" },
-          { "name": "CHANNEL", "class_name": "ChannelStoreDO" },
+          { "name": "CHANNEL_STORE", "class_name": "ChannelStoreDO" },
           { "name": "USAGE", "class_name": "UsageDO" },
           { "name": "LIMITER", "class_name": "LimiterDO" },
         ],
