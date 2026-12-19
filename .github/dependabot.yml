@@ -8,6 +8,28 @@ updates:
     groups:
       dev-tooling:
         dependency-type: development
+    # The update-types limit these rules to version updates; security updates still come through.
+    ignore:
+      # typescript-eslint does not support TypeScript 7 yet.
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
+      # @cloudflare/vitest-pool-workers still requires Vitest 4.
+      - dependency-name: vitest
+        update-types: ['version-update:semver-major']
+      # Keep the types at the oldest Node.js version we support (see engines in package.json).
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
+      # ts-mls requires exact versions of these; update them together with ts-mls.
+      - dependency-name: '@noble/curves'
+        update-types:
+          - 'version-update:semver-major'
+          - 'version-update:semver-minor'
+          - 'version-update:semver-patch'
+      - dependency-name: '@noble/hashes'
+        update-types:
+          - 'version-update:semver-major'
+          - 'version-update:semver-minor'
+          - 'version-update:semver-patch'
   - package-ecosystem: github-actions
     directory: /
     schedule:
