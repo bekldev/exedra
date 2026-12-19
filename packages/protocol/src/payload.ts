@@ -1,30 +1,103 @@
 import { z } from 'zod'
-import { Seq } from './schemas.ts'
+import { Id, SpaceKind } from './schemas.ts'
 
 export const MAX_TEXT_LENGTH = 4000
 
-/**
- * The plaintext inside an MLS application message. The server never sees it.
+/*
+ * Plaintext formats that only clients see. The server stores and relays them as ciphertext.
  */
-export const AppPayload = z.discriminatedUnion('t', [
-  z.object({ v: z.literal(1), t: z.literal('text'), body: z.string().min(1).max(MAX_TEXT_LENGTH) }),
-  z.object({
-    v: z.literal(1),
-    t: z.literal('edit'),
-    target: Seq,
-    body: z.string().min(1).max(MAX_TEXT_LENGTH),
-  }),
-  z.object({ v: z.literal(1), t: z.literal('delete'), target: Seq }),
-])
-export type AppPayload = z.infer<typeof AppPayload>
 
-export function encodePayload(payload: AppPayload): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify(AppPayload.parse(payload)))
+const B64 = z.string().regex(/^[A-Za-z0-9_-]*$/)
+const Key32 = B64.length(43)
+
+/** The content of a chat message. Edits replace the stored ciphertext and raise `rev`. */
+export const MessageContent = z.object({
+  v: z.literal(2),
+  t: z.literal('text'),
+  body: z.string().min(1).max(MAX_TEXT_LENGTH),
+  rev: z.number().int().min(0).max(10_000),
+})
+export type MessageContent = z.infer<typeof MessageContent>
+
+/** Sent inside the space's MLS group with every commit: all space keys and known member keys. */
+export const Handover = z.object({
+  v: z.literal(2),
+  t: z.literal('handover'),
+  keys: z.array(Key32).min(1).max(1000),
+  /** Member signing keys seen in the group so far, so new members can verify old messages. */
+  ledger: z.record(Id, B64.max(200)),
+})
+export type Handover = z.infer<typeof Handover>
+
+/** Invitation to a direct message, sealed to the recipient's mailbox key in a shared guild. */
+export const DmInvite = z.object({
+  v: z.literal(2),
+  t: z.literal('dm_invite'),
+  spaceId: Id,
+  joinSecret: Key32,
+  proofKey: Key32,
+  /** The inviter's member id and signing key inside the new direct message. */
+  peerMemberId: Id,
+  peerKey: B64.max(200),
+  /** The inviter's member id in the guild the invite was sent through. */
+  from: Id,
+})
+export type DmInvite = z.infer<typeof DmInvite>
+
+export const Profile = z.object({
+  v: z.literal(2),
+  displayName: z.string().min(1).max(64),
+})
+export type Profile = z.infer<typeof Profile>
+
+export const InvitePreviewContent = z.object({
+  v: z.literal(2),
+  name: z.string().min(1).max(64),
+})
+export type InvitePreviewContent = z.infer<typeof InvitePreviewContent>
+
+const KeyPair = z.object({ pub: B64.max(6000), priv: B64.max(6000) })
+
+/** The keyring's root item: account-wide secrets that every device needs. */
+export const KeyringRoot = z.object({
+  v: z.literal(2),
+  t: z.literal('root'),
+  displayName: z.string().min(1).max(64),
+  /** Derives a device's pseudonym inside each space. */
+  seed: Key32,
+  /** Safety codes the person confirmed, keyed by `spaceId:memberId`. */
+  verified: z.record(z.string().max(140), z.object({ fingerprint: B64.max(64), at: z.number() })),
+})
+export type KeyringRoot = z.infer<typeof KeyringRoot>
+
+/** One keyring item per space the account belongs to. */
+export const KeyringSpace = z.object({
+  v: z.literal(2),
+  t: z.literal('space'),
+  spaceId: Id,
+  kind: SpaceKind,
+  memberId: Id,
+  /** The current member secret first; a second entry exists while a rotation is in flight. */
+  secrets: z.array(Key32).min(1).max(2),
+  memberKey: KeyPair,
+  mailboxKey: KeyPair,
+  keys: z.array(Key32).max(1000),
+  ledger: z.record(Id, B64.max(200)),
+  /** Direct messages: the key the invited person proves knowledge of when joining. */
+  proofKey: Key32.optional(),
+  /** Direct messages: who the other person is in the guild the invite went through. */
+  peer: z.object({ spaceId: Id, memberId: Id }).optional(),
+  joinedAt: z.number(),
+})
+export type KeyringSpace = z.infer<typeof KeyringSpace>
+
+export function encodeJson(value: unknown): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(value))
 }
 
-export function decodePayload(bytes: Uint8Array): AppPayload {
+export function decodeJson<T>(schema: z.ZodType<T>, bytes: Uint8Array): T {
   const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes)
-  return AppPayload.parse(JSON.parse(text))
+  return schema.parse(JSON.parse(text))
 }
 
 export const ErrorCode = {

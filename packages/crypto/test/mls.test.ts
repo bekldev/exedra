@@ -7,7 +7,7 @@ import {
   commitKeyRotation,
   commitMembershipChanges,
   computeSafetyCode,
-  createChannelGroup,
+  createSpaceGroup,
   createDeviceKeys,
   createKeyPackages,
   decodeGroup,
@@ -19,7 +19,6 @@ import {
   groupMembers,
   joinFromWelcome,
   processIncoming,
-  safetyCodeFromGroup,
 } from '../src/index.ts'
 
 interface Device {
@@ -28,8 +27,8 @@ interface Device {
   upload: { data: string }[]
 }
 
-async function device(userId: string, deviceId: string, suite: CiphersuiteName): Promise<Device> {
-  const keys = await createDeviceKeys(userId, deviceId)
+async function device(memberId: string, mdid: string, suite: CiphersuiteName): Promise<Device> {
+  const keys = await createDeviceKeys(memberId, mdid)
   const kp = await createKeyPackages(keys, suite, 2, false)
   return { keys, packages: kp.stored, upload: kp.upload }
 }
@@ -51,19 +50,19 @@ async function receive(group: GroupHandle, data: Uint8Array) {
 
 for (const suite of CIPHERSUITES) {
   describe(`MLS with ${suite}`, () => {
-    const channel = 'channel_0001'
+    const channel = 'space_00001'
 
     it('adds devices, exchanges messages and survives a state round-trip', async () => {
       const alice = await device('user_alice', 'dev_alice1', suite)
       const bob = await device('user_bob01', 'dev_bob001', suite)
       const bob2 = await device('user_bob01', 'dev_bob002', suite)
 
-      let aliceGroup = await createChannelGroup(alice.keys, channel, 0, suite)
+      let aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
       const commit = await commitMembershipChanges(
         aliceGroup,
         [
-          { userId: 'user_bob01', deviceId: 'dev_bob001', keyPackage: bob.upload[0]!.data },
-          { userId: 'user_bob01', deviceId: 'dev_bob002', keyPackage: bob2.upload[0]!.data },
+          { memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey },
+          { memberId: 'user_bob01', mdid: 'dev_bob002', keyPackage: bob2.upload[0]!.data, signatureKey: bob2.keys.signaturePublicKey },
         ],
         [],
         fromBase64Url,
@@ -84,7 +83,7 @@ for (const suite of CIPHERSUITES) {
       const r1 = await receive(bobGroup, m1.data)
       bobGroup = r1.group
       expect(r1.text).toBe('Guten Morgen')
-      expect(r1.sender).toEqual({ userId: 'user_alice', deviceId: 'dev_alice1' })
+      expect(r1.sender).toEqual({ memberId: 'user_alice', mdid: 'dev_alice1' })
 
       bobGroup = decodeGroup(encodeGroup(bobGroup))
       const m2 = await send(bobGroup, 'Hallo zurück')
@@ -94,7 +93,7 @@ for (const suite of CIPHERSUITES) {
       expect(r2b.text).toBe('Guten Morgen')
       expect(
         groupMembers(bob2Group)
-          .map((m) => m.deviceId)
+          .map((m) => m.mdid)
           .sort(),
       ).toEqual(['dev_alice1', 'dev_bob001', 'dev_bob002'])
     })
@@ -102,10 +101,10 @@ for (const suite of CIPHERSUITES) {
     it('rejects a modified ciphertext', async () => {
       const alice = await device('user_alice', 'dev_alice1', suite)
       const bob = await device('user_bob01', 'dev_bob001', suite)
-      let aliceGroup = await createChannelGroup(alice.keys, channel, 0, suite)
+      let aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
       const c = await commitMembershipChanges(
         aliceGroup,
-        [{ userId: 'user_bob01', deviceId: 'dev_bob001', keyPackage: bob.upload[0]!.data }],
+        [{ memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey }],
         [],
         fromBase64Url,
       )
@@ -121,11 +120,11 @@ for (const suite of CIPHERSUITES) {
     it('rejects a key package that claims a different identity', async () => {
       const alice = await device('user_alice', 'dev_alice1', suite)
       const mallory = await device('user_mallo', 'dev_mallo1', suite)
-      const aliceGroup = await createChannelGroup(alice.keys, channel, 0, suite)
+      const aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
       await expect(
         commitMembershipChanges(
           aliceGroup,
-          [{ userId: 'user_bob01', deviceId: 'dev_bob001', keyPackage: mallory.upload[0]!.data }],
+          [{ memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: mallory.upload[0]!.data, signatureKey: mallory.keys.signaturePublicKey }],
           [],
           fromBase64Url,
         ),
@@ -136,12 +135,12 @@ for (const suite of CIPHERSUITES) {
       const alice = await device('user_alice', 'dev_alice1', suite)
       const bob = await device('user_bob01', 'dev_bob001', suite)
       const carol = await device('user_carol', 'dev_carol1', suite)
-      let aliceGroup = await createChannelGroup(alice.keys, channel, 0, suite)
+      let aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
       const c1 = await commitMembershipChanges(
         aliceGroup,
         [
-          { userId: 'user_bob01', deviceId: 'dev_bob001', keyPackage: bob.upload[0]!.data },
-          { userId: 'user_carol', deviceId: 'dev_carol1', keyPackage: carol.upload[0]!.data },
+          { memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey },
+          { memberId: 'user_carol', mdid: 'dev_carol1', keyPackage: carol.upload[0]!.data, signatureKey: carol.keys.signaturePublicKey },
         ],
         [],
         fromBase64Url,
@@ -152,7 +151,7 @@ for (const suite of CIPHERSUITES) {
         .group
 
       const c2 = await commitMembershipChanges(aliceGroup, [], ['dev_carol1'], fromBase64Url)
-      expect(c2.removed).toEqual([{ userId: 'user_carol', deviceId: 'dev_carol1' }])
+      expect(c2.removed).toEqual([{ memberId: 'user_carol', mdid: 'dev_carol1' }])
       aliceGroup = c2.accepted
       const bobAfter = await processIncoming(bobGroup, c2.commit)
       expect(bobAfter.kind).toBe('commit')
@@ -169,12 +168,12 @@ for (const suite of CIPHERSUITES) {
     it('a new member cannot read messages from before joining', async () => {
       const alice = await device('user_alice', 'dev_alice1', suite)
       const bob = await device('user_bob01', 'dev_bob001', suite)
-      let aliceGroup = await createChannelGroup(alice.keys, channel, 0, suite)
+      let aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
       const old = await send(aliceGroup, 'vor dem Beitritt')
       aliceGroup = old.group
       const c = await commitMembershipChanges(
         aliceGroup,
-        [{ userId: 'user_bob01', deviceId: 'dev_bob001', keyPackage: bob.upload[0]!.data }],
+        [{ memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey }],
         [],
         fromBase64Url,
       )
@@ -186,67 +185,59 @@ for (const suite of CIPHERSUITES) {
     it('derives the same call key on all devices and a new one after rotation', async () => {
       const alice = await device('user_alice', 'dev_alice1', suite)
       const bob = await device('user_bob01', 'dev_bob001', suite)
-      let aliceGroup = await createChannelGroup(alice.keys, channel, 0, suite)
+      let aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
       const c = await commitMembershipChanges(
         aliceGroup,
-        [{ userId: 'user_bob01', deviceId: 'dev_bob001', keyPackage: bob.upload[0]!.data }],
+        [{ memberId: 'user_bob01', mdid: 'dev_bob001', keyPackage: bob.upload[0]!.data, signatureKey: bob.keys.signaturePublicKey }],
         [],
         fromBase64Url,
       )
       aliceGroup = c.accepted
       let bobGroup = (await joinFromWelcome(c.welcome!, groupIdFor(channel, 0), finder(bob))).group
 
-      const aliceSend = await exportCallKey(aliceGroup, 'dev_alice1')
-      expect(await exportCallKey(bobGroup, 'dev_alice1')).toEqual(aliceSend)
-      expect(await exportCallKey(bobGroup, 'dev_bob001')).not.toEqual(aliceSend)
+      const aliceSend = await exportCallKey(aliceGroup, 'chan_0001', 'dev_alice1')
+      expect(await exportCallKey(bobGroup, 'chan_0001', 'dev_alice1')).toEqual(aliceSend)
+      expect(await exportCallKey(bobGroup, 'chan_0001', 'dev_bob001')).not.toEqual(aliceSend)
 
       const rotation = await commitKeyRotation(aliceGroup)
       aliceGroup = rotation.accepted
       const processed = await processIncoming(bobGroup, rotation.commit)
       bobGroup = processed.group
-      const rotated = await exportCallKey(aliceGroup, 'dev_alice1')
+      const rotated = await exportCallKey(aliceGroup, 'chan_0001', 'dev_alice1')
       expect(rotated).not.toEqual(aliceSend)
-      expect(await exportCallKey(bobGroup, 'dev_alice1')).toEqual(rotated)
+      expect(await exportCallKey(bobGroup, 'chan_0001', 'dev_alice1')).toEqual(rotated)
     })
 
-    it('computes a symmetric safety code that changes when a device is added', async () => {
+    it('rejects a key package whose signature key differs from the registered one', async () => {
       const alice = await device('user_alice', 'dev_alice1', suite)
       const bob = await device('user_bob01', 'dev_bob001', suite)
-      const bob2 = await device('user_bob01', 'dev_bob002', suite)
-      let aliceGroup = await createChannelGroup(alice.keys, channel, 0, suite)
-      const c = await commitMembershipChanges(
-        aliceGroup,
-        [{ userId: 'user_bob01', deviceId: 'dev_bob001', keyPackage: bob.upload[0]!.data }],
-        [],
-        fromBase64Url,
-      )
-      aliceGroup = c.accepted
-      const bobGroup = (await joinFromWelcome(c.welcome!, groupIdFor(channel, 0), finder(bob)))
-        .group
-      const fromAlice = safetyCodeFromGroup(aliceGroup, 'user_alice', 'user_bob01')!
-      const fromBob = safetyCodeFromGroup(bobGroup, 'user_bob01', 'user_alice')!
-      expect(fromAlice.groups).toHaveLength(12)
-      expect(fromAlice.groups.every((g) => /^\d{5}$/.test(g))).toBe(true)
-      expect(fromBob).toEqual(fromAlice)
-
-      const c2 = await commitMembershipChanges(
-        aliceGroup,
-        [{ userId: 'user_bob01', deviceId: 'dev_bob002', keyPackage: bob2.upload[0]!.data }],
-        [],
-        fromBase64Url,
-      )
-      const after = safetyCodeFromGroup(c2.accepted, 'user_alice', 'user_bob01')!
-      expect(after.fingerprint).not.toBe(fromAlice.fingerprint)
+      const other = await device('user_bob01', 'dev_bob001', suite)
+      const aliceGroup = await createSpaceGroup(alice.keys, channel, 0, suite)
+      await expect(
+        commitMembershipChanges(
+          aliceGroup,
+          [
+            {
+              memberId: 'user_bob01',
+              mdid: 'dev_bob001',
+              keyPackage: other.upload[0]!.data,
+              signatureKey: bob.keys.signaturePublicKey,
+            },
+          ],
+          [],
+          fromBase64Url,
+        ),
+      ).rejects.toThrow(/signature key/)
     })
   })
 }
 
 describe('safety code construction', () => {
   it('does not depend on argument order', () => {
-    const a = { userId: 'aaaaaaaa', keys: [new Uint8Array([1, 2, 3])] }
-    const b = { userId: 'bbbbbbbb', keys: [new Uint8Array([4, 5, 6]), new Uint8Array([0, 1])] }
+    const a = { id: 'aaaaaaaa', keys: [new Uint8Array([1, 2, 3])] }
+    const b = { id: 'bbbbbbbb', keys: [new Uint8Array([4, 5, 6]), new Uint8Array([0, 1])] }
     expect(computeSafetyCode(a, b)).toEqual(computeSafetyCode(b, a))
-    const b2 = { userId: 'bbbbbbbb', keys: [new Uint8Array([0, 1]), new Uint8Array([4, 5, 6])] }
+    const b2 = { id: 'bbbbbbbb', keys: [new Uint8Array([0, 1]), new Uint8Array([4, 5, 6])] }
     expect(computeSafetyCode(a, b2)).toEqual(computeSafetyCode(a, b))
   })
 })

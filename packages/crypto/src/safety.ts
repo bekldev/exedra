@@ -1,6 +1,5 @@
 import { sha512 } from '@noble/hashes/sha2.js'
-import { toBase64Url, utf8 } from '@exedra/protocol'
-import { type GroupHandle, groupMembers } from './mls.ts'
+import { fromBase64Url, toBase64Url, utf8 } from '@exedra/protocol'
 
 const FINGERPRINT_VERSION = 0
 const ITERATIONS = 5200
@@ -25,8 +24,8 @@ function sortedKeyMaterial(keys: Uint8Array[]): Uint8Array {
 }
 
 /**
- * Signal's numeric fingerprint construction, applied to the sorted signature keys of all
- * devices of one user: 30 digits per user.
+ * Signal's numeric fingerprint construction, applied to the sorted keys of one party: 30 digits
+ * per party.
  */
 function userDigits(userId: string, keys: Uint8Array[]): string {
   const material = sortedKeyMaterial(keys)
@@ -54,11 +53,11 @@ export interface SafetyCode {
 }
 
 export function computeSafetyCode(
-  a: { userId: string; keys: Uint8Array[] },
-  b: { userId: string; keys: Uint8Array[] },
+  a: { id: string; keys: Uint8Array[] },
+  b: { id: string; keys: Uint8Array[] },
 ): SafetyCode {
-  const [first, second] = a.userId < b.userId ? [a, b] : [b, a]
-  const digits = userDigits(first.userId, first.keys) + userDigits(second.userId, second.keys)
+  const [first, second] = a.id < b.id ? [a, b] : [b, a]
+  const digits = userDigits(first.id, first.keys) + userDigits(second.id, second.keys)
   const groups: string[] = []
   for (let i = 0; i < 60; i += 5) groups.push(digits.slice(i, i + 5))
   const fingerprint = toBase64Url(
@@ -69,17 +68,17 @@ export function computeSafetyCode(
   return { groups, fingerprint }
 }
 
-/** Safety code between two users, based on the device keys present in a shared MLS group. */
-export function safetyCodeFromGroup(
-  group: GroupHandle,
-  userA: string,
-  userB: string,
-): SafetyCode | null {
-  const members = groupMembers(group)
-  const keysOf = (userId: string) =>
-    members.filter((m) => m.userId === userId).map((m) => m.signaturePublicKey)
-  const a = keysOf(userA)
-  const b = keysOf(userB)
-  if (a.length === 0 || b.length === 0) return null
-  return computeSafetyCode({ userId: userA, keys: a }, { userId: userB, keys: b })
+/**
+ * Safety code between two members of a space, based on their member signing keys. The code
+ * stays the same when someone adds or removes a device, because devices are certified by the
+ * member key.
+ */
+export function memberSafetyCode(
+  a: { memberId: string; signingKey: string },
+  b: { memberId: string; signingKey: string },
+): SafetyCode {
+  return computeSafetyCode(
+    { id: a.memberId, keys: [fromBase64Url(a.signingKey)] },
+    { id: b.memberId, keys: [fromBase64Url(b.signingKey)] },
+  )
 }

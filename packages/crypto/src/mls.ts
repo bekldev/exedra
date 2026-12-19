@@ -37,7 +37,7 @@ import {
   wireformats,
   zeroOutUint8Array,
 } from 'ts-mls'
-import { type CiphersuiteName, fromUtf8, toBase64Url, utf8 } from '@exedra/protocol'
+import { type CiphersuiteName, bytesEqual, fromUtf8, toBase64Url, utf8 } from '@exedra/protocol'
 
 export class MlsProtocolError extends Error {
   override name = 'MlsProtocolError'
@@ -65,15 +65,16 @@ export function suiteImpl(suite: CiphersuiteName): Promise<CiphersuiteImpl> {
   return impl
 }
 
+/** A device inside a space's MLS group, named by its pseudonyms. */
 export interface MemberIdentity {
-  userId: string
-  deviceId: string
+  memberId: string
+  mdid: string
 }
 
 const IDENTITY_PATTERN = /^([A-Za-z0-9_-]{8,64})\.([A-Za-z0-9_-]{8,64})$/
 
 export function encodeIdentity(id: MemberIdentity): Uint8Array {
-  return utf8(`${id.userId}.${id.deviceId}`)
+  return utf8(`${id.memberId}.${id.mdid}`)
 }
 
 export function parseCredential(credential: Credential): MemberIdentity {
@@ -82,12 +83,13 @@ export function parseCredential(credential: Credential): MemberIdentity {
   }
   const match = IDENTITY_PATTERN.exec(fromUtf8(credential.identity))
   if (!match) throw new MlsProtocolError('malformed credential identity')
-  return { userId: match[1]!, deviceId: match[2]! }
+  return { memberId: match[1]!, mdid: match[2]! }
 }
 
 /**
- * Accepts only basic credentials in the Exedra identity format. Whether a credential belongs to
- * the person it claims is checked by comparing safety codes out of band.
+ * Accepts only basic credentials in the Exedra identity format. Before a client adds a device it
+ * checks that the device's signature key carries a certificate from the member key, and the
+ * member key itself is confirmed by comparing safety codes out of band.
  */
 export const exedraAuthService: AuthenticationService = {
   batchSize: 64,
@@ -118,17 +120,29 @@ export function suiteNameFromId(id: number): CiphersuiteName {
 // ---------- Device keys ----------
 
 export interface DeviceKeys {
-  userId: string
-  deviceId: string
+  memberId: string
+  mdid: string
   signaturePublicKey: Uint8Array
   signaturePrivateKey: Uint8Array
 }
 
-/** All supported suites use Ed25519 signatures, so one signature key serves every group. */
-export async function createDeviceKeys(userId: string, deviceId: string): Promise<DeviceKeys> {
+/**
+ * A device's signature key inside one space. All supported suites use Ed25519, so the key works
+ * for every generation of the space's group, and it also signs the device's chat messages.
+ */
+export async function createDeviceKeys(memberId: string, mdid: string): Promise<DeviceKeys> {
   const impl = await suiteImpl('MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519')
   const pair = await generateSignatureKeyPair(impl)
-  return { userId, deviceId, signaturePublicKey: pair.publicKey, signaturePrivateKey: pair.signKey }
+  return { memberId, mdid, signaturePublicKey: pair.publicKey, signaturePrivateKey: pair.signKey }
+}
+
+/** Signs with a device key, whichever format the local WebCrypto produced it in. */
+export async function signWithDevice(
+  device: Pick<DeviceKeys, 'signaturePrivateKey'>,
+  message: Uint8Array,
+): Promise<Uint8Array> {
+  const impl = await suiteImpl('MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519')
+  return impl.signature.sign(device.signaturePrivateKey, message)
 }
 
 export interface StoredKeyPackage {
@@ -198,8 +212,8 @@ export interface GroupHandle {
   state: ClientState
 }
 
-export function groupIdFor(channelId: string, generation: number): Uint8Array {
-  return utf8(`exedra:${channelId}:${generation}`)
+export function groupIdFor(spaceId: string, generation: number): Uint8Array {
+  return utf8(`exedra:v2:${spaceId}:${generation}`)
 }
 
 export function encodeGroup(group: GroupHandle): Uint8Array {
@@ -247,9 +261,9 @@ export function groupMembers(group: GroupHandle): GroupMember[] {
   return members
 }
 
-export async function createChannelGroup(
+export async function createSpaceGroup(
   device: DeviceKeys,
-  channelId: string,
+  spaceId: string,
   generation: number,
   suite: CiphersuiteName,
 ): Promise<GroupHandle> {
@@ -258,7 +272,7 @@ export async function createChannelGroup(
   const stored = kp.stored[0]!
   const state = await createGroup({
     context,
-    groupId: groupIdFor(channelId, generation),
+    groupId: groupIdFor(spaceId, generation),
     keyPackage: decode(keyPackageDecoder, stored.publicPackage)!,
     privateKeyPackage: decode(privateKeyPackageDecoder, stored.privatePackage)!,
   })
@@ -297,6 +311,8 @@ export async function joinFromWelcome(
 
 export interface AddRequest extends MemberIdentity {
   keyPackage: string | Uint8Array
+  /** The device key the server registered and the member key certified. */
+  signatureKey: Uint8Array
 }
 
 export interface CommitOutput {
@@ -309,13 +325,13 @@ export interface CommitOutput {
 }
 
 /**
- * Builds one commit that adds and removes devices. Key packages whose credential does not match
- * the expected identity or the group ciphersuite are rejected.
+ * Builds one commit that adds and removes devices. Key packages whose credential or signature
+ * key does not match the expected device, or that use another ciphersuite, are rejected.
  */
 export async function commitMembershipChanges(
   group: GroupHandle,
   adds: AddRequest[],
-  removeDeviceIds: string[],
+  removeMdids: string[],
   decodeB64: (s: string) => Uint8Array,
 ): Promise<CommitOutput> {
   const context = await contextFor(group.suite)
@@ -323,31 +339,34 @@ export async function commitMembershipChanges(
   const added: MemberIdentity[] = []
   const removed: MemberIdentity[] = []
   const current = groupMembers(group)
-  const currentDevices = new Set(current.map((m) => m.deviceId))
+  const currentDevices = new Set(current.map((m) => m.mdid))
 
   for (const add of adds) {
-    if (currentDevices.has(add.deviceId)) continue
+    if (currentDevices.has(add.mdid)) continue
     const bytes = typeof add.keyPackage === 'string' ? decodeB64(add.keyPackage) : add.keyPackage
     const keyPackage = decodeKeyPackageMessage(bytes)
     if (keyPackage.cipherSuite !== context.cipherSuite.id) {
       throw new MlsProtocolError('key package uses a different ciphersuite')
     }
     const identity = parseCredential(keyPackage.leafNode.credential)
-    if (identity.userId !== add.userId || identity.deviceId !== add.deviceId) {
+    if (identity.memberId !== add.memberId || identity.mdid !== add.mdid) {
       throw new MlsProtocolError('key package identity does not match')
+    }
+    if (!bytesEqual(keyPackage.leafNode.signaturePublicKey, add.signatureKey)) {
+      throw new MlsProtocolError('key package signature key does not match')
     }
     proposals.push(await processKeyPackage({ context, state: group.state, keyPackage }))
     added.push(identity)
   }
 
-  const removeSet = new Set(removeDeviceIds)
+  const removeSet = new Set(removeMdids)
   for (const member of current) {
-    if (!removeSet.has(member.deviceId)) continue
+    if (!removeSet.has(member.mdid)) continue
     proposals.push({
       proposalType: defaultProposalTypes.remove,
       remove: { removed: member.leafIndex },
     })
-    removed.push({ userId: member.userId, deviceId: member.deviceId })
+    removed.push({ memberId: member.memberId, mdid: member.mdid })
   }
 
   const result = await createCommit({
@@ -406,7 +425,7 @@ export async function processIncoming(
   const senderOf = (leaf: number | undefined): MemberIdentity | null => {
     if (leaf === undefined) return null
     const m = before.find((x) => x.leafIndex === leaf)
-    return m ? { userId: m.userId, deviceId: m.deviceId } : null
+    return m ? { memberId: m.memberId, mdid: m.mdid } : null
   }
   const result = await processMessage({ context, state: group.state, message: msg })
   result.consumed.forEach(zeroOutUint8Array)
@@ -424,16 +443,17 @@ export async function processIncoming(
   }
 }
 
-/** Per-sender media key for calls, derived with the MLS exporter of the current epoch. */
+/** Per-sender media key for a call, derived with the MLS exporter of the current epoch. */
 export async function exportCallKey(
   group: GroupHandle,
-  senderDeviceId: string,
+  channelId: string,
+  senderMdid: string,
 ): Promise<Uint8Array> {
   const impl = await suiteImpl(group.suite)
   return mlsExporter(
     group.state.keySchedule.exporterSecret,
-    'exedra call media v1',
-    utf8(senderDeviceId),
+    'exedra call v2',
+    utf8(`${channelId}:${senderMdid}`),
     32,
     impl,
   )

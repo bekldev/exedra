@@ -4,7 +4,6 @@ import {
   buildLinkUrl,
   createLinkSecret,
   createStorageKey,
-  hashLinkSecret,
   linkControlCode,
   openRecord,
   parseLinkUrl,
@@ -30,16 +29,15 @@ describe('local storage encryption', () => {
 })
 
 describe('device linking', () => {
-  it('derives a stable control code and hash from the secret', async () => {
+  it('derives a stable control code from the secret', () => {
     const secret = createLinkSecret()
-    expect(await linkControlCode(secret)).toMatch(/^\d{3} \d{3}$/)
-    expect(await linkControlCode(secret)).toBe(await linkControlCode(secret))
-    expect(await hashLinkSecret(secret)).not.toContain(secret)
+    expect(linkControlCode(secret)).toMatch(/^\d{3} \d{3}$/)
+    expect(linkControlCode(secret)).toBe(linkControlCode(secret))
   })
 
   it('parses its own link format', () => {
     const secret = createLinkSecret()
-    const target = { userId: 'user_abcdefgh', linkId: 'abcdefghijkl', secret }
+    const target = { accountId: 'acct_abcdefgh', linkId: 'abcdefghijkl', secret }
     const url = buildLinkUrl('https://example.test', target)
     expect(parseLinkUrl(url)).toEqual(target)
     expect(parseLinkUrl('https://example.test/#/link/x/y/z')).toBeNull()
