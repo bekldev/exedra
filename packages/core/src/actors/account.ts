@@ -258,6 +258,7 @@ export class AccountActor {
       deviceId: input.deviceId,
       devices,
       wrappedKey: this.wrappedKeyOf(input.credentialId),
+      recoveryKey: this.meta('recovery_key') ?? null,
     }
   }
 
@@ -275,6 +276,16 @@ export class AccountActor {
       input.data,
       input.credentialId,
     )
+  }
+
+  /** Stores the account key sealed with a recovery code, replacing the previous one; null removes it. */
+  setRecoveryKey(input: { data: string | null }): void {
+    this.requireAccount()
+    if (input.data === null) this.env.sql.exec(`DELETE FROM meta WHERE k = 'recovery_key'`)
+    else {
+      this.env.sql.exec(`INSERT OR REPLACE INTO meta (k, v) VALUES ('recovery_key', ?)`, input.data)
+    }
+    this.deliver({ event: { v: 2, type: 'account_changed' } })
   }
 
   /**

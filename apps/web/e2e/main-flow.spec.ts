@@ -1,7 +1,10 @@
 import { type BrowserContext, type Page, expect, test } from '@playwright/test'
 
 /** Gives the page a software passkey authenticator through the Chrome DevTools Protocol. */
-async function withPasskeys(context: BrowserContext): Promise<Page> {
+async function withPasskeys(context: BrowserContext, hasPrf = true): Promise<Page> {
+  // Every device gets its own network, or the tests would share one anonymous rate limit.
+  const part = () => Math.floor(Math.random() * 254) + 1
+  await context.setExtraHTTPHeaders({ 'CF-Connecting-IP': `10.${part()}.${part()}.${part()}` })
   const page = await context.newPage()
   const cdp = await context.newCDPSession(page)
   await cdp.send('WebAuthn.enable')
@@ -12,7 +15,7 @@ async function withPasskeys(context: BrowserContext): Promise<Page> {
       hasResidentKey: true,
       hasUserVerification: true,
       isUserVerified: true,
-      hasPrf: true,
+      hasPrf,
       automaticPresenceSimulation: true,
     },
   })
@@ -26,6 +29,23 @@ function recordApiBodies(page: Page): string[] {
     if (req.url().includes('/api/')) bodies.push(req.postData() ?? '')
   })
   return bodies
+}
+
+/**
+ * Looks for the texts as they are and as base64url, at each of the three possible alignments.
+ * Texts need about eight characters: shorter ones turn up in ciphertext by chance.
+ */
+function expectNoPlaintext(bodies: string[], texts: string[]): void {
+  const needles = texts.flatMap((text) => [
+    text,
+    ...[0, 1, 2].map((shift) => {
+      const bytes = Buffer.concat([Buffer.alloc(shift), Buffer.from(text)])
+      // The first and last characters also depend on the neighbouring bytes.
+      const end = Math.floor((bytes.length * 8) / 6)
+      return bytes.toString('base64url').slice(shift === 0 ? 0 : shift + 1, end)
+    }),
+  ])
+  for (const body of bodies) for (const needle of needles) expect(body).not.toContain(needle)
 }
 
 async function register(page: Page, name: string): Promise<void> {
@@ -42,7 +62,8 @@ test('two people share a server, its history and a direct message without the se
   const bobContext = await browser.newContext()
   const alice = await withPasskeys(aliceContext)
   const bob = await withPasskeys(bobContext)
-  const bodies = [...recordApiBodies(alice), ...recordApiBodies(bob)]
+  const aliceBodies = recordApiBodies(alice)
+  const bobBodies = recordApiBodies(bob)
 
   await register(alice, 'Alice Adler')
   await register(bob, 'Bob Berg')
@@ -108,18 +129,12 @@ test('two people share a server, its history and a direct message without the se
   await aliceDm.press('Enter')
   await expect(bob.getByText(dmText)).toBeVisible({ timeout: 60_000 })
 
-  for (const body of bodies) {
-    for (const secret of [
-      'vertraulich',
-      'angekommen',
-      'Lesekreis',
-      'allgemeines',
-      'Alice',
-      'Bob',
-    ]) {
-      expect(body).not.toContain(secret)
-    }
-  }
+  expect(aliceBodies.join('').length).toBeGreaterThan(1000)
+  expect(bobBodies.join('').length).toBeGreaterThan(1000)
+  expectNoPlaintext(
+    [...aliceBodies, ...bobBodies],
+    ['vertraulich', 'angekommen', 'Lesekreis', 'allgemeines', 'Alice Adler', 'Bob Berg'],
+  )
 
   await aliceContext.close()
   await bobContext.close()
@@ -191,6 +206,75 @@ test('a newly linked device and a fresh sign-in both see the whole history', asy
 
   await firstContext.close()
   await secondContext.close()
+})
+
+test('a recovery code unlocks the account when the passkey has no PRF support', async ({
+  browser,
+}) => {
+  const context = await browser.newContext()
+  const page = await withPasskeys(context, false)
+  const bodies = recordApiBodies(page)
+  await register(page, 'Emil Ernst')
+  await page.getByRole('button', { name: 'Neuen Server gründen' }).first().click()
+  await page.getByLabel('Name des Servers').fill('Tagebuch')
+  await page
+    .getByRole('dialog')
+    .getByRole('button', { name: 'Server gründen', exact: true })
+    .click()
+  const composer = page.getByRole('textbox', { name: 'Nachricht an #allgemeines' })
+  await expect(composer).toBeEnabled()
+  await composer.fill('Ein Eintrag von früher.')
+  await composer.press('Enter')
+  await expect(page.getByText('Ein Eintrag von früher.')).toBeVisible()
+
+  const create = async (button: string) => {
+    await page.getByRole('button', { name: button }).click()
+    const dialog = page.getByRole('dialog')
+    const parts = await dialog
+      .getByRole('group', { name: 'Wiederherstellungscode' })
+      .locator('span')
+      .allTextContents()
+    expect(parts).toHaveLength(8)
+    return { code: parts.join('-'), dialog }
+  }
+  // The banner leads to the settings, and goes away once there is a code.
+  await page.getByRole('link', { name: 'Wiederherstellungscode erstellen' }).click()
+  const first = await create('Wiederherstellungscode erstellen')
+  await first.dialog.getByRole('button', { name: 'Ich habe ihn gespeichert' }).click()
+  await expect(page.getByText('Ein Wiederherstellungscode ist aktiv.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Ausblenden' })).toBeHidden()
+
+  // Cancelling keeps the current code valid.
+  const cancelled = await create('Neuen Code erstellen')
+  await cancelled.dialog.getByRole('button', { name: 'Abbrechen' }).click()
+
+  await page.getByRole('button', { name: 'Abmelden' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Abmelden' }).click()
+  await page.getByRole('button', { name: 'Mit Passkey anmelden' }).click()
+  await expect(page.getByRole('heading', { name: 'Dieses Gerät entsperren' })).toBeVisible()
+
+  const field = page.getByLabel('Wiederherstellungscode')
+  const unlock = page.getByRole('button', { name: 'Mit Code entsperren' })
+  await field.fill(cancelled.code)
+  await unlock.click()
+  await expect(page.getByRole('alert')).toContainText('nicht richtig')
+  await field.fill(first.code.toLowerCase().replaceAll('-', ' '))
+  await unlock.click()
+  await page
+    .getByRole('link', { name: /Tagebuch/ })
+    .first()
+    .click()
+  await expect(page.getByText('Ein Eintrag von früher.')).toBeVisible({ timeout: 60_000 })
+
+  expect(bodies.join('').length).toBeGreaterThan(1000)
+  expectNoPlaintext(bodies, [
+    first.code,
+    first.code.replaceAll('-', ''),
+    'Ein Eintrag von früher',
+    'Tagebuch',
+    'Emil Ernst',
+  ])
+  await context.close()
 })
 
 test('opening a voice channel shows the call screen', async ({ browser }) => {

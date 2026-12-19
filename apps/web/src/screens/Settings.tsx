@@ -5,7 +5,7 @@ import { errorKey, useEngine } from '../lib/hooks.ts'
 import { deleteAccount, forgetThisDevice, logout } from '../lib/session.ts'
 import { useApp } from '../lib/store.ts'
 import { type Theme, applyTheme, getTheme } from '../lib/theme.ts'
-import { ConfirmDialog, LinkQrDialog } from './Dialogs.tsx'
+import { ConfirmDialog, LinkQrDialog, RecoveryCodeDialog } from './Dialogs.tsx'
 
 export function Settings({ onMenu }: { onMenu: () => void }) {
   const lang = useLang()
@@ -13,6 +13,8 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
   const me = useApp((s) => s.account)!
   const [theme, setThemeState] = useState<Theme>(getTheme())
   const [name, setName] = useState(me.displayName)
+  const [newCode, setNewCode] = useState(false)
+  const [removeCode, setRemoveCode] = useState(false)
   const [confirmLogout, setConfirmLogout] = useState(false)
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState<MessageKey | null>(null)
@@ -173,6 +175,34 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
             </ul>
           </section>
 
+          <section className="settings-section" aria-labelledby="settings-recovery">
+            <div>
+              <h2 id="settings-recovery" className="title-lg">
+                {t('recovery.title')}
+              </h2>
+              <p className="body-sm muted">{t('recovery.intro')}</p>
+            </div>
+            {me.recoveryCode ? (
+              <p className="body-sm">{t('recovery.active')}</p>
+            ) : !me.passkeyUnlock ? (
+              <p className="body-sm">{t('settings.noPasskeyUnlock')}</p>
+            ) : null}
+            <div className="row">
+              <button type="button" className="btn btn-secondary" onClick={() => setNewCode(true)}>
+                {me.recoveryCode ? t('recovery.renew') : t('recovery.create')}
+              </button>
+              {me.recoveryCode ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost error-text"
+                  onClick={() => setRemoveCode(true)}
+                >
+                  {t('recovery.remove')}
+                </button>
+              ) : null}
+            </div>
+          </section>
+
           <section className="settings-section" aria-labelledby="settings-account">
             <h2 id="settings-account" className="title-lg">
               {t('settings.account')}
@@ -196,9 +226,6 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
                 {t('devices.unlinkThis')}
               </button>
             </div>
-            {!me.passkeyUnlock ? (
-              <p className="body-sm muted">{t('settings.noPasskeyUnlock')}</p>
-            ) : null}
             <div className="danger-zone">
               <h3 className="title-md error-text">{t('account.deleteTitle')}</h3>
               <p className="body-sm">{t('account.deleteBody')}</p>
@@ -228,12 +255,23 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
           }}
         />
       ) : null}
+      {newCode ? <RecoveryCodeDialog onClose={() => setNewCode(false)} /> : null}
+      {removeCode ? (
+        <ConfirmDialog
+          title={t('recovery.removeTitle')}
+          body={t(me.passkeyUnlock ? 'recovery.removeBody' : 'recovery.removeBodyNoPasskey')}
+          confirmLabel={t('recovery.remove')}
+          danger
+          onClose={() => setRemoveCode(false)}
+          onConfirm={() => engine.removeRecoveryCode()}
+        />
+      ) : null}
       {confirmLogout ? (
         <ConfirmDialog
           title={t('settings.logout')}
-          body={t('settings.logoutNoUnlock')}
+          body={t(me.recoveryCode ? 'settings.logoutWithCode' : 'settings.logoutNoUnlock')}
           confirmLabel={t('settings.logout')}
-          danger
+          danger={!me.recoveryCode}
           onClose={() => setConfirmLogout(false)}
           onConfirm={() => logout()}
         />

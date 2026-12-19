@@ -6,6 +6,7 @@ import { Dialog } from '../components/Dialog.tsx'
 import { QrCode } from '../components/QrCode.tsx'
 import { type MessageKey, formatDate, formatDateTime, t } from '../i18n/index.ts'
 import { isApiError } from '../lib/api.ts'
+import { createRecoveryCode } from '@exedra/crypto'
 import { errorKey, useEngine } from '../lib/hooks.ts'
 import { type ChannelView as ChannelInfo, navigate, useApp } from '../lib/store.ts'
 
@@ -445,6 +446,62 @@ export function LinkQrDialog({ onClose }: { onClose: () => void }) {
       ) : (
         <p className="body-sm muted">{t('common.loading')}</p>
       )}
+    </Dialog>
+  )
+}
+
+/** Shows a new recovery code once. It only becomes valid when the person confirms they saved it. */
+export function RecoveryCodeDialog({ onClose }: { onClose: () => void }) {
+  const engine = useEngine()
+  const replaces = useApp((s) => s.account?.recoveryCode ?? false)
+  const [code] = useState(createRecoveryCode)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<MessageKey | null>(null)
+  const activate = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await engine.setRecoveryCode(code)
+      onClose()
+    } catch (err) {
+      setError(errorKey(err))
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog
+      title={t('recovery.title')}
+      onClose={onClose}
+      actions={
+        <>
+          <button type="button" className="btn btn-ghost" onClick={onClose}>
+            {t('common.cancel')}
+          </button>
+          <CopyButton text={code} />
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={busy}
+            onClick={() => void activate()}
+          >
+            {t('recovery.saved')}
+          </button>
+        </>
+      }
+    >
+      <p className="body-lg">{t('recovery.dialogIntro')}</p>
+      <div className="safety-grid" role="group" aria-label={t('recovery.code')}>
+        {code.split('-').map((part, i) => (
+          <span key={i}>{part}</span>
+        ))}
+      </div>
+      <p className="body-sm muted">{t('recovery.warning')}</p>
+      {replaces ? <p className="body-sm">{t('recovery.replaces')}</p> : null}
+      {error ? (
+        <p className="error-text" role="alert">
+          {t(error)}
+        </p>
+      ) : null}
     </Dialog>
   )
 }

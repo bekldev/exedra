@@ -16,6 +16,8 @@ export interface AccountResponse {
   devices: DeviceInfo[]
   /** The account key wrapped for the passkey this session signed in with, if it has one. */
   wrappedKey: string | null
+  /** The account key sealed with the recovery code, if the account has one. */
+  recoveryKey: string | null
 }
 
 export interface SessionStarted {

@@ -453,6 +453,17 @@ export function createApi(deps: ApiDeps) {
     return json({ ok: true })
   })
 
+  route('PUT', '/account/recovery-key', 'session', async (c) => {
+    const body = await c.body(WrappedKeyRequest)
+    await dir.account(c.session.accountId).setRecoveryKey({ data: body.data })
+    return json({ ok: true })
+  })
+
+  route('DELETE', '/account/recovery-key', 'session', async (c) => {
+    await dir.account(c.session.accountId).setRecoveryKey({ data: null })
+    return json({ ok: true })
+  })
+
   route('GET', '/account/keyring', 'session', async (c) =>
     json(await dir.account(c.session.accountId).keyring()),
   )
