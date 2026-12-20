@@ -334,7 +334,11 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       expect(Object.keys(account).sort()).toEqual([
         'accountId',
         'deviceId',
+        'deviceKey',
         'devices',
+        'keyEpoch',
+        'keyStale',
+        'passkeys',
         'pushKey',
         'recoveryKey',
         'wrappedKey',
@@ -362,13 +366,18 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       const h = await setup()
       const alice = await new Client(h).register()
       const stored = async () => (await alice.api<AccountResponse>('GET', '/account')).recoveryKey
-      const path = '/account/recovery-key'
+      const path = '/account/unlock/recovery'
+      const id = randomId()
+      const put = (by: Client, data: string, version: number, epoch = 0) =>
+        by.api('PUT', path, { epoch, data, item: { id, version, data: opaque('unlock item') } })
       expect(await stored()).toBeNull()
-      await expectFailure(new Client(h).api('PUT', path, { data: opaque('x') }), 'unauthorized')
-      await expectFailure(alice.api('PUT', path, { data: '' }), 'bad_request')
+      await expectFailure(put(new Client(h), opaque('x'), 0), 'unauthorized')
+      await expectFailure(put(alice, '', 0), 'bad_request')
 
-      await alice.api('PUT', path, { data: opaque('first') })
-      await alice.api('PUT', path, { data: opaque('second') })
+      await put(alice, opaque('first'), 0)
+      await put(alice, opaque('second'), 1)
+      await expectFailure(put(alice, opaque('lost'), 1), 'conflict')
+      await expectFailure(put(alice, opaque('wrong key'), 2, 1), 'conflict')
       expect(await stored()).toBe(opaque('second'))
 
       // Signing in alone does not return it, and every device of the account can fetch it.
@@ -380,19 +389,123 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       expect(await stored()).toBeNull()
     })
 
+    it('renews the account key in one step after a device was removed', async () => {
+      const h = await setup()
+      const alice = await new Client(h).register()
+      const account = () => alice.api<AccountResponse>('GET', '/account')
+      const ring = () =>
+        alice.api<{ epoch: number; items: KeyringItem[] }>('GET', '/account/keyring')
+      const unlock = (kind: string, data: string, epoch = 0) =>
+        alice.api('PUT', `/account/unlock/${kind}`, {
+          epoch,
+          data: opaque(data),
+          item: { id: randomId(), version: 0, data: opaque('unlock item') },
+        })
+      const firstDevice = alice.deviceId
+      await unlock('device', 'copy for the first device')
+      const firstCookie = alice.cookie
+      await alice.login(false)
+      const secondDevice = alice.deviceId
+      await unlock('device', 'copy for the second device')
+      await unlock('recovery', 'copy for the code')
+      await expectFailure(unlock('something', 'x'), 'not_found')
+      alice.cookie = firstCookie
+      alice.deviceId = firstDevice
+      const linkProof = secret()
+      const link = await alice.api<{ linkId: string }>('POST', '/account/links', {
+        epoch: 0,
+        proofHash: await hashSecret(linkProof),
+        transfer: opaque('old account key'),
+      })
+
+      const before = await account()
+      expect(before).toMatchObject({
+        keyEpoch: 0,
+        keyStale: false,
+        deviceKey: opaque('copy for the first device'),
+        passkeys: [alice.credentialId],
+      })
+      await alice.api('DELETE', `/account/devices/${secondDevice}`)
+      expect(await account()).toMatchObject({ keyEpoch: 0, keyStale: true })
+
+      const { items } = await ring()
+      const newItem = { id: randomId(), data: opaque('resealed root') }
+      const request = {
+        epoch: 0,
+        seen: items.map(({ id, version }) => ({ id, version })),
+        items: [newItem],
+        labels: [{ id: firstDevice, label: opaque('resealed label') }],
+        devices: [
+          { id: firstDevice, data: opaque('new copy') },
+          { id: secondDevice, data: opaque('must not be stored') },
+        ],
+        passkeys: [{ id: alice.credentialId, data: opaque('new passkey copy') }],
+        recovery: opaque('new copy for the code'),
+      }
+      const renew = (change: object) =>
+        alice.api<{ epoch: number }>('POST', '/account/renew-key', { ...request, ...change })
+      await expectFailure(renew({ epoch: 1 }), 'conflict')
+      await expectFailure(renew({ seen: request.seen.slice(1) }), 'conflict')
+      const outdated = request.seen.map((s, i) => (i === 0 ? { ...s, version: s.version + 1 } : s))
+      await expectFailure(renew({ seen: outdated }), 'conflict')
+      await expectFailure(
+        renew({ items: [newItem, { ...newItem, data: opaque('twice') }] }),
+        'conflict',
+      )
+      // A refused renewal leaves everything as it was.
+      expect((await ring()).items).toEqual(items)
+      expect(await account()).toMatchObject({ keyEpoch: 0, keyStale: true })
+
+      expect(await renew({})).toEqual({ epoch: 1 })
+      expect(await ring()).toEqual({ epoch: 1, items: [{ ...newItem, version: 1 }] })
+      const after = await account()
+      expect(after).toMatchObject({
+        keyEpoch: 1,
+        keyStale: false,
+        wrappedKey: opaque('new passkey copy'),
+        deviceKey: opaque('new copy'),
+        recoveryKey: opaque('new copy for the code'),
+      })
+      expect(after.devices.map((d) => d.label)).toEqual([opaque('resealed label')])
+
+      // Nothing sealed with the old key gets in any more, and old links hand nothing over.
+      const path = `/account/keyring/${newItem.id}`
+      await expectFailure(
+        alice.api('PUT', path, { epoch: 0, version: 1, data: opaque('old') }),
+        'conflict',
+      )
+      await expectFailure(alice.api('DELETE', `${path}?epoch=0`), 'conflict')
+      await expectFailure(unlock('device', 'old'), 'conflict')
+      await expectFailure(
+        alice.api('POST', `/account/links/${link.linkId}/claim`, { proof: linkProof }),
+        'not_found',
+      )
+      await expectFailure(renew({}), 'conflict')
+
+      // A recovery code that was removed does not come back with a renewal.
+      await alice.api('DELETE', '/account/unlock/recovery')
+      const seen = [{ id: newItem.id, version: 1 }]
+      expect(await renew({ epoch: 1, seen })).toEqual({ epoch: 2 })
+      expect((await account()).recoveryKey).toBeNull()
+    })
+
     it('rejects cross-site requests, invalid input and cookies outside the account path', async () => {
       const h = await setup()
       const alice = await new Client(h).register()
       const foreign = await h.fetch('/api/v2/account/keyring/abcdefghijkl', {
         method: 'PUT',
-        body: { version: 0, data: opaque('x') },
+        body: { epoch: 0, version: 0, data: opaque('x') },
         cookie: alice.cookie,
         ip: alice.ip,
         origin: 'https://evil.example',
       })
       expect(foreign.status).toBe(403)
       await expectFailure(
-        alice.api('PUT', '/account/keyring/abcdefghijkl', { version: 0, data: 'not base64!' }),
+        alice.api('PUT', '/account/keyring/abcdefghijkl', {
+          epoch: 0,
+          version: 0,
+          data: 'not base64!',
+        }),
         'bad_request',
       )
       // The session cookie alone does not open a space.
@@ -406,15 +519,24 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       const alice = await new Client(h).register()
       const itemId = randomId()
       const first = await alice.api<{ version: number }>('PUT', `/account/keyring/${itemId}`, {
+        epoch: 0,
         version: 0,
         data: opaque('v1'),
       })
       expect(first.version).toBe(1)
       await expectFailure(
-        alice.api('PUT', `/account/keyring/${itemId}`, { version: 0, data: opaque('lost') }),
+        alice.api('PUT', `/account/keyring/${itemId}`, {
+          epoch: 0,
+          version: 0,
+          data: opaque('lost'),
+        }),
         'conflict',
       )
-      await alice.api('PUT', `/account/keyring/${itemId}`, { version: 1, data: opaque('v2') })
+      await alice.api('PUT', `/account/keyring/${itemId}`, {
+        epoch: 0,
+        version: 1,
+        data: opaque('v2'),
+      })
       let ring = await alice.api<{ items: KeyringItem[] }>('GET', '/account/keyring')
       expect(ring.items.find((i) => i.id === itemId)).toEqual({
         id: itemId,
@@ -422,7 +544,7 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
         data: opaque('v2'),
       })
       expect(ring.items).toHaveLength(2)
-      await alice.api('DELETE', `/account/keyring/${itemId}`)
+      await alice.api('DELETE', `/account/keyring/${itemId}?epoch=0`)
       ring = await alice.api<{ items: KeyringItem[] }>('GET', '/account/keyring')
       expect(ring.items).toHaveLength(1)
     })
@@ -750,7 +872,13 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
         'conflict',
       )
       expect((await alice.snapshot()).mls.rotationNeeded).toBe(true)
-      await bob.api('PUT', '/secret', { secretHash: await hashSecret(secret()) })
+      const rotate = async (from: string) =>
+        bob.api('PUT', '/secret', {
+          from: await hashSecret(from),
+          secretHash: await hashSecret(secret()),
+        })
+      await expectFailure(rotate(secret()), 'conflict')
+      await rotate(bob.memberSecret)
       await expectFailure(bob.auth(), 'unauthorized')
     })
 
@@ -803,6 +931,7 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       const alice = await new Client(h).register()
       const proof = secret()
       const { linkId } = await alice.api<{ linkId: string }>('POST', '/account/links', {
+        epoch: 0,
         proofHash: await hashSecret(proof),
         transfer: opaque('sealed account key'),
       })
@@ -834,6 +963,7 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       // A signed-in device without the key claims it through a fresh link.
       const proof2 = secret()
       const link2 = await alice.api<{ linkId: string }>('POST', '/account/links', {
+        epoch: 0,
         proofHash: await hashSecret(proof2),
         transfer: opaque('again'),
       })
@@ -877,6 +1007,7 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       await alice.api('PATCH', '', { name: opaque('neu') })
       await socket.next((e) => e.type === 'space_changed')
       await bob.client.api('PUT', `/account/keyring/${randomId()}`, {
+        epoch: 0,
         version: 0,
         data: opaque('x'),
       })

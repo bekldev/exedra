@@ -60,12 +60,22 @@ export function isRecoveryCode(code: string): boolean {
   return parseRecoveryCode(code) !== null
 }
 
-function recoveryKey(code: string): Uint8Array {
+function codeBytes(code: string): Uint8Array {
   const bytes = parseRecoveryCode(code)
   if (!bytes) throw new Error('not a recovery code')
-  return derive(bytes, 'exedra recovery wrap v2')
+  return bytes
 }
 
+function recoveryKey(code: string): Uint8Array {
+  return derive(codeBytes(code), 'exedra recovery wrap v2')
+}
+
+/** The secret a code stands for, see unlock.ts. */
+export function recoverySecret(code: string): Uint8Array {
+  return derive(codeBytes(code), 'exedra recovery unlock v2')
+}
+
+/** The previous format, which cannot be renewed. Only opened, and replaced when used. */
 export async function sealRecovery(
   code: string,
   accountId: string,

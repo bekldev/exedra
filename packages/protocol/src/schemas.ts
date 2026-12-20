@@ -18,7 +18,7 @@ export const LIMITS = {
   sealedNameBytes: 1024,
   sealedProfileBytes: 2048,
   publicKeyBytes: 4096,
-  wrappedKeyBytes: 512,
+  wrappedKeyBytes: 2048,
   keyringItems: 1000,
   keyringItemBytes: 64 * 1024,
   channelsPerSpace: 50,
@@ -123,14 +123,44 @@ export const LoginVerifyRequest = z.object({
   /** The device this browser already is, if it kept its local keys. Otherwise a new device is created. */
   deviceId: Id.optional(),
 })
-export const WrappedKeyRequest = z.object({ data: Bytes(LIMITS.wrappedKeyBytes).min(1) })
+const KeyEpoch = z.number().int().min(0)
+const WrappedKey = Bytes(LIMITS.wrappedKeyBytes).min(1)
+const CredentialId = z.string().min(1).max(1024)
+
+export const UnlockKind = z.enum(['passkey', 'device', 'recovery'])
+export type UnlockKind = z.infer<typeof UnlockKind>
+
+/** Stores a copy of the account key together with the keyring item needed to renew it. */
+export const UnlockPutRequest = z.object({
+  epoch: KeyEpoch,
+  data: WrappedKey,
+  item: KeyringWrite.extend({ version: z.number().int().min(0) }),
+})
+
+/** Replaces the account key: everything sealed with the old one is written again at once. */
+export const RenewKeyRequest = z.object({
+  epoch: KeyEpoch,
+  /** Every keyring item the new ones are based on. The server refuses if any has changed. */
+  seen: z.array(z.object({ id: Id, version: z.number().int().min(1) })).max(LIMITS.keyringItems),
+  items: z.array(KeyringWrite).min(1).max(LIMITS.keyringItems),
+  labels: z.array(z.object({ id: Id, label: SealedName })).max(LIMITS.devicesPerAccount),
+  devices: z
+    .array(z.object({ id: Id, data: WrappedKey }))
+    .min(1)
+    .max(LIMITS.devicesPerAccount),
+  passkeys: z.array(z.object({ id: CredentialId, data: WrappedKey })).max(100),
+  recovery: WrappedKey.nullable(),
+})
+export type RenewKeyRequest = z.infer<typeof RenewKeyRequest>
 export const DeviceLabelRequest = z.object({ label: SealedName })
 export const KeyringPutRequest = z.object({
+  epoch: KeyEpoch,
   /** The version the client last read; 0 creates the item. */
   version: z.number().int().min(0),
   data: Bytes(LIMITS.keyringItemBytes).min(1),
 })
 export const LinkCreateRequest = z.object({
+  epoch: KeyEpoch,
   proofHash: Secret,
   transfer: Bytes(LIMITS.wrappedKeyBytes).min(1),
 })
@@ -211,7 +241,11 @@ export const JoinDmRequest = z.object({
 export const SpaceTicketRequest = z.object({ commitment: Secret })
 export const RenameSpaceRequest = z.object({ name: SealedName })
 export const ProfileRequest = z.object({ profile: SealedProfile })
-export const RotateSecretRequest = z.object({ secretHash: Secret })
+export const RotateSecretRequest = z.object({
+  /** The hash the server has now, so two devices cannot overwrite each other's new secret. */
+  from: Secret,
+  secretHash: Secret,
+})
 export const KeyPackageUpload = z.object({
   keyPackages: z.array(KeyPackageItem).min(1).max(LIMITS.keyPackagesPerUpload),
   /** Drops this device's earlier packages, for a device that lost its local group state. */

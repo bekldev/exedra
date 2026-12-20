@@ -14,10 +14,18 @@ export interface AccountResponse {
   accountId: string
   deviceId: string
   devices: DeviceInfo[]
-  /** The account key wrapped for the passkey this session signed in with, if it has one. */
+  /** Counts how often the account key was renewed. */
+  keyEpoch: number
+  /** A device was removed since, so one of the others should renew the account key. */
+  keyStale: boolean
+  /** The account key sealed for the passkey this session signed in with, if it has a copy. */
   wrappedKey: string | null
-  /** The account key sealed with the recovery code, if the account has one. */
+  /** The account key sealed for this device, if it has a copy. */
+  deviceKey: string | null
+  /** The account key sealed for the recovery code, if the account has one. */
   recoveryKey: string | null
+  /** Credential ids of all passkeys with a copy of the account key. */
+  passkeys: string[]
   /** The key browsers need to subscribe to this server's pushes. */
   pushKey: string
 }
@@ -28,6 +36,7 @@ export interface SessionStarted {
   /** True when the server created a new device for this sign-in. */
   newDevice: boolean
   wrappedKey: string | null
+  keyEpoch: number
 }
 
 export interface KeyringItem {

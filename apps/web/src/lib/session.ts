@@ -10,19 +10,26 @@ import {
   PRF_SALT,
   accountKeys,
   createAccountKey,
+  isLegacyCopy,
   linkProof,
+  openAccountKey,
   openLinkTransfer,
   openRecovery,
+  passkeySecret,
+  randomBytes,
   randomKey,
+  recoverySecret,
+  sealAccountKey,
+  unlockKeys,
   unwrapAccountKey,
-  wrapAccountKey,
 } from '@exedra/crypto'
 import { api, isApiError, onUnauthorized } from './api.ts'
 import { SecureStore } from './db.ts'
 import { deviceLabel } from './device.ts'
-import { Engine } from './engine.ts'
+import { Engine, type UsedUnlock } from './engine.ts'
 import { dropSubscription, resetPushChoice } from './push.ts'
 import { emptyState, store } from './store.ts'
+import { RECOVERY, openDeviceCopy, passkeyName } from './unlock.ts'
 
 type CreationOptions = Parameters<typeof startRegistration>[0]['optionsJSON']
 type RequestOptions = Parameters<typeof startAuthentication>[0]['optionsJSON']
@@ -36,6 +43,14 @@ interface LocalAccount {
   accountId: string
   deviceId: string
   accountKey: Uint8Array | null
+  /** Both missing in records from before account keys could be renewed. */
+  keyEpoch?: number
+  deviceSecret?: Uint8Array | null
+}
+
+interface KnownKey {
+  accountKey: Uint8Array
+  keyEpoch: number
 }
 
 const ACCOUNT_SLOT = 'account'
@@ -131,32 +146,66 @@ async function registrationPrf(response: Awaited<ReturnType<typeof startRegistra
 // ---------- Local state ----------
 
 /** Records the signed-in account. Anything from another account or device is wiped first. */
-async function adoptLocal(
-  accountId: string,
-  deviceId: string,
-  accountKey: Uint8Array | null,
-): Promise<Uint8Array | null> {
+async function adoptLocal(accountId: string, deviceId: string, key?: KnownKey): Promise<void> {
   const local = await openDb()
   const known = await local.get<LocalAccount>(ACCOUNT_SLOT)
   const sameAccount = known?.accountId === accountId
-  if (!known || !sameAccount || known.deviceId !== deviceId) {
+  const sameDevice = sameAccount && known.deviceId === deviceId
+  if (!sameDevice) {
     if (known) await dropSubscription()
     await local.deletePrefix('')
   }
-  const key = accountKey ?? (sameAccount ? (known?.accountKey ?? null) : null)
-  await local.put(ACCOUNT_SLOT, { accountId, deviceId, accountKey: key } satisfies LocalAccount)
-  return key
+  await local.put(ACCOUNT_SLOT, {
+    accountId,
+    deviceId,
+    accountKey: key?.accountKey ?? (sameAccount ? known.accountKey : null),
+    keyEpoch: key?.keyEpoch ?? (sameAccount ? (known.keyEpoch ?? 0) : 0),
+    deviceSecret: (sameDevice && known.deviceSecret) || randomBytes(32),
+  } satisfies LocalAccount)
+}
+
+async function updateLocal(change: Partial<LocalAccount>): Promise<void> {
+  const local = await openDb()
+  const known = await local.get<LocalAccount>(ACCOUNT_SLOT)
+  if (known) await local.put(ACCOUNT_SLOT, { ...known, ...change } satisfies LocalAccount)
 }
 
 function resetState(phase: 'signedOut' | 'locked'): void {
   store.set({ phase, ...emptyState })
 }
 
-async function startEngine(accountKey: Uint8Array, account?: AccountResponse): Promise<void> {
-  store.set({ phase: 'starting' })
-  const acc = account ?? (await api.get<AccountResponse>(''))
+/** The account key was renewed elsewhere, and this device has no way to open the new one. */
+async function lock(): Promise<void> {
   engine?.stop()
-  engine = await Engine.start(await openDb(), accountKey, acc)
+  engine = null
+  await updateLocal({ accountKey: null })
+  resetState('locked')
+}
+
+/** Starts the app with the key this device has, or with the renewed one sealed for it. */
+async function start(used: UsedUnlock[] = [], account?: AccountResponse): Promise<void> {
+  const acc = account ?? (await api.get<AccountResponse>(''))
+  const db = await openDb()
+  const local = await db.get<LocalAccount>(ACCOUNT_SLOT)
+  const deviceSecret = local?.deviceSecret
+  const epoch = local?.keyEpoch ?? 0
+  let accountKey = epoch === acc.keyEpoch ? (local?.accountKey ?? null) : null
+  if (!accountKey && deviceSecret && acc.keyEpoch >= epoch) {
+    accountKey = await openDeviceCopy(acc, deviceSecret)
+    if (accountKey) await updateLocal({ accountKey, keyEpoch: acc.keyEpoch })
+  }
+  if (!accountKey || !deviceSecret) {
+    await lock()
+    return
+  }
+  store.set({ phase: 'starting' })
+  engine?.stop()
+  const secrets = { accountKey, keyEpoch: acc.keyEpoch, deviceSecret }
+  const hooks = {
+    saveKey: (accountKey: Uint8Array, keyEpoch: number) => updateLocal({ accountKey, keyEpoch }),
+    locked: lock,
+  }
+  engine = await Engine.start(db, secrets, acc, hooks, used)
   store.set({ phase: 'ready' })
 }
 
@@ -171,16 +220,17 @@ export async function bootstrap(): Promise<void> {
   })
   try {
     const account = await api.get<AccountResponse>('')
-    const key = await adoptLocal(account.accountId, account.deviceId, null)
-    if (!key) {
-      resetState('locked')
-      return
-    }
-    await startEngine(key, account)
+    await adoptLocal(account.accountId, account.deviceId)
+    await start([], account)
   } catch (err) {
+    if (store.get().phase === 'locked') return
     if (isApiError(err, 'unauthorized')) store.set({ phase: 'signedOut' })
     else store.set({ phase: 'signedOut', notice: 'error.generic' })
   }
+}
+
+function passkeyUnlock(prf: Uint8Array, credentialId: string): UsedUnlock {
+  return { kind: 'passkey', name: passkeyName(credentialId), secret: passkeySecret(prf) }
 }
 
 export async function register(displayName: string): Promise<void> {
@@ -193,6 +243,7 @@ export async function register(displayName: string): Promise<void> {
     overrideCreateOptions: (o) => withPrfCreate(o, displayName),
   })
   const prf = await registrationPrf(response)
+  const passkey = prf ? passkeyUnlock(prf, response.id) : null
   const accountKey = createAccountKey()
   const keys = accountKeys(accountKey)
   const rootId = keys.itemId('root')
@@ -201,13 +252,21 @@ export async function register(displayName: string): Promise<void> {
     token,
     response: stripPrf(response),
     deviceLabel: await keys.sealLabel(deviceLabel()),
-    ...(prf ? { wrappedKey: await wrapAccountKey(prf, accountKey, response.id) } : {}),
+    ...(passkey
+      ? {
+          wrappedKey: await sealAccountKey(
+            await unlockKeys(passkey.secret),
+            { name: passkey.name, epoch: 0 },
+            accountKey,
+          ),
+        }
+      : {}),
     keyring: [{ id: rootId, data: await keys.sealItem(rootId, encodeJson(root)) }],
   })
-  await adoptLocal(res.accountId, res.deviceId, accountKey)
+  await adoptLocal(res.accountId, res.deviceId, { accountKey, keyEpoch: res.keyEpoch })
   resetPushChoice()
-  if (!prf) store.set({ notice: 'notice.noPrf' })
-  await startEngine(accountKey)
+  if (!passkey) store.set({ notice: 'notice.noPrf' })
+  await start(passkey ? [passkey] : [])
 }
 
 export async function login(): Promise<void> {
@@ -228,25 +287,19 @@ export async function login(): Promise<void> {
     response: stripPrf(response),
     ...(keep ? { deviceId: known.deviceId } : {}),
   })
-  let accountKey: Uint8Array | null = null
-  if (prf && res.wrappedKey) {
-    accountKey = await unwrapAccountKey(prf, res.wrappedKey, response.id).catch(() => null)
+  const passkey = prf ? passkeyUnlock(prf, response.id) : null
+  let key: KnownKey | undefined
+  if (prf && passkey && res.wrappedKey) {
+    const address = { name: passkey.name, epoch: res.keyEpoch }
+    const accountKey = await (
+      isLegacyCopy(res.wrappedKey)
+        ? unwrapAccountKey(prf, res.wrappedKey, response.id)
+        : openAccountKey(passkey.secret, address, res.wrappedKey)
+    ).catch(() => null)
+    if (accountKey) key = { accountKey, keyEpoch: res.keyEpoch }
   }
-  accountKey = await adoptLocal(res.accountId, res.deviceId, accountKey)
-  if (!accountKey) {
-    resetState('locked')
-    return
-  }
-  // A passkey that can derive keys but has no wrapped copy yet gets one now.
-  if (prf && !res.wrappedKey) {
-    const data = await wrapAccountKey(prf, accountKey, response.id)
-    await api.put('/wrapped-key', { data }).catch(() => undefined)
-  }
-  if (res.newDevice) {
-    const label = await accountKeys(accountKey).sealLabel(deviceLabel())
-    await api.put('/device-label', { label }).catch(() => undefined)
-  }
-  await startEngine(accountKey)
+  await adoptLocal(res.accountId, res.deviceId, key)
+  await start(passkey ? [passkey] : [])
 }
 
 /** Registers this browser as a new device of the account that created the link. */
@@ -265,49 +318,48 @@ export async function linkThisDevice(target: LinkTarget): Promise<void> {
     overrideCreateOptions: (o) => withPrfCreate(o, null),
   })
   const prf = await registrationPrf(response)
-  const res = await api.post<{ accountId: string; deviceId: string; transfer: string }>(
-    '/link/verify',
-    { ...body, token, response: stripPrf(response) },
-  )
+  const res = await api.post<{
+    accountId: string
+    deviceId: string
+    transfer: string
+    keyEpoch: number
+  }>('/link/verify', { ...body, token, response: stripPrf(response) })
   const accountKey = await openLinkTransfer(target.secret, target.accountId, res.transfer)
-  await adoptLocal(res.accountId, res.deviceId, accountKey)
-  const keys = accountKeys(accountKey)
-  await api.put('/device-label', { label: await keys.sealLabel(deviceLabel()) })
-  if (prf)
-    await api.put('/wrapped-key', { data: await wrapAccountKey(prf, accountKey, response.id) })
-  else store.set({ notice: 'notice.noPrf' })
-  await startEngine(accountKey)
+  await adoptLocal(res.accountId, res.deviceId, { accountKey, keyEpoch: res.keyEpoch })
+  if (!prf) store.set({ notice: 'notice.noPrf' })
+  await start(prf ? [passkeyUnlock(prf, response.id)] : [])
 }
 
 /** A signed-in device without the account key takes it from a link made on another device. */
 export async function unlockWithLink(target: LinkTarget): Promise<void> {
   const account = await api.get<AccountResponse>('')
   if (account.accountId !== target.accountId) throw new Error('other_account')
-  const res = await api.post<{ transfer: string }>(`/links/${target.linkId}/claim`, {
-    proof: linkProof(target.secret),
-  })
-  await finishUnlock(account, await openLinkTransfer(target.secret, target.accountId, res.transfer))
+  const res = await api.post<{ transfer: string; keyEpoch: number }>(
+    `/links/${target.linkId}/claim`,
+    {
+      proof: linkProof(target.secret),
+    },
+  )
+  const accountKey = await openLinkTransfer(target.secret, target.accountId, res.transfer)
+  await adoptLocal(account.accountId, account.deviceId, { accountKey, keyEpoch: res.keyEpoch })
+  await start()
 }
 
 /** A signed-in device without the account key opens it with the recovery code. */
 export async function unlockWithRecoveryCode(code: string): Promise<void> {
   const account = await api.get<AccountResponse>('')
   if (!account.recoveryKey) throw new Error('no_recovery_code')
-  const accountKey = await openRecovery(code, account.accountId, account.recoveryKey).catch(() => {
+  const { accountId, deviceId, keyEpoch, recoveryKey } = account
+  const secret = recoverySecret(code)
+  const accountKey = await (
+    isLegacyCopy(recoveryKey)
+      ? openRecovery(code, accountId, recoveryKey)
+      : openAccountKey(secret, { name: RECOVERY, epoch: keyEpoch }, recoveryKey)
+  ).catch(() => {
     throw new Error('wrong_recovery_code')
   })
-  await finishUnlock(account, accountKey)
-}
-
-async function finishUnlock(account: AccountResponse, accountKey: Uint8Array): Promise<void> {
-  await adoptLocal(account.accountId, account.deviceId, accountKey)
-  const own = account.devices.find((d) => d.id === account.deviceId)
-  if (own && !own.label) {
-    await api.put('/device-label', {
-      label: await accountKeys(accountKey).sealLabel(deviceLabel()),
-    })
-  }
-  await startEngine(accountKey, account)
+  await adoptLocal(accountId, deviceId, { accountKey, keyEpoch })
+  await start([{ kind: 'recovery', name: RECOVERY, secret }], account)
 }
 
 /** Signs out and removes the account key and all space data from this browser. */
@@ -321,7 +373,11 @@ export async function logout(): Promise<void> {
   await local.deletePrefix('')
   // Remembering the device id lets this browser keep its pseudonyms when signing in again.
   if (known) {
-    await local.put(ACCOUNT_SLOT, { ...known, accountKey: null } satisfies LocalAccount)
+    await local.put(ACCOUNT_SLOT, {
+      ...known,
+      accountKey: null,
+      deviceSecret: null,
+    } satisfies LocalAccount)
   }
   resetState('signedOut')
 }

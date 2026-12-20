@@ -77,8 +77,8 @@ export const KeyringSpace = z.object({
   spaceId: Id,
   kind: SpaceKind,
   memberId: Id,
-  /** The current member secret first; a second entry exists while a rotation is in flight. */
-  secrets: z.array(Key32).min(1).max(2),
+  /** The newest member secret first; older ones stay until the server has taken the new one. */
+  secrets: z.array(Key32).min(1).max(4),
   memberKey: KeyPair,
   mailboxKey: KeyPair,
   keys: z.array(Key32).max(1000),
@@ -90,6 +90,25 @@ export const KeyringSpace = z.object({
   joinedAt: z.number(),
 })
 export type KeyringSpace = z.infer<typeof KeyringSpace>
+
+/**
+ * One keyring item per way to unlock the account key: what it takes to seal a new account key for
+ * it. The secrets that open those copies are not in here.
+ */
+export const KeyringUnlock = z.object({
+  v: z.literal(2),
+  t: z.literal('unlock'),
+  /** `passkey:<credential id>`, `device:<device id>` or `recovery`. */
+  name: z.string().min(1).max(1100),
+  pub: B64.max(4096),
+  auth: Key32,
+  /** The device that set it up. A recovery code ends with the device that created it. */
+  by: Id,
+})
+export type KeyringUnlock = z.infer<typeof KeyringUnlock>
+
+/** Any keyring item except the root. */
+export const KeyringEntry = z.discriminatedUnion('t', [KeyringSpace, KeyringUnlock])
 
 export function encodeJson(value: unknown): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(value))

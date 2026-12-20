@@ -290,7 +290,10 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
       {removeDevice ? (
         <ConfirmDialog
           title={t('devices.removeTitle')}
-          body={t('devices.removeBody')}
+          body={
+            t('devices.removeBody') +
+            (engine.endsRecoveryCode(removeDevice) ? ` ${t('devices.removeEndsCode')}` : '')
+          }
           confirmLabel={t('devices.remove')}
           danger
           onClose={() => setRemoveDevice(null)}
