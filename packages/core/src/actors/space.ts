@@ -465,8 +465,12 @@ export class SpaceActor {
     this.broadcast({ v: 2, type: 'space_changed' })
   }
 
-  rotateSecret(input: Who & { secretHash: string }): void {
+  rotateSecret(input: Who & { from: string; secretHash: string }): void {
     this.requireMember(input)
+    const row = one(
+      this.env.sql.exec(`SELECT secret_hash FROM members WHERE member_id = ?`, input.memberId),
+    )
+    if (asString(row?.secret_hash) !== input.from) fail(ErrorCode.conflict)
     this.env.sql.exec(
       `UPDATE members SET secret_hash = ? WHERE member_id = ?`,
       input.secretHash,

@@ -192,6 +192,8 @@ export class SpaceClient {
   private pendingSync: Promise<void> | null = null
   private stopped = false
   private connected = false
+  /** The member secret the server accepted last. */
+  private secret: string | null = null
 
   constructor(host: SpaceHost, spaceId: string) {
     this.host = host
@@ -268,6 +270,7 @@ export class SpaceClient {
           mdid: this.mdid,
         })
         this.token = { value: res.token, expiresAt: res.expiresAt }
+        this.secret = secret
         return res.token
       } catch (err) {
         if (isApiError(err, 'forbidden')) return 'unregistered'
@@ -1211,24 +1214,42 @@ export class SpaceClient {
     await this.sync()
   }
 
-  /** Removes another device of this account from the space, by its pseudonym here. */
-  async removeAccountDevice(deviceId: string): Promise<void> {
-    const mdid = deriveMdid(this.host.seed(), this.spaceId, deviceId)
+  /** Pseudonyms of this member's devices that are not, or no longer, devices of the account. */
+  strangers(deviceIds: string[]): string[] {
+    const known = new Set(deviceIds.map((id) => deriveMdid(this.host.seed(), this.spaceId, id)))
+    const me = this.snapshot?.members.find((m) => m.memberId === this.item.memberId)
+    return (me?.devices ?? []).filter((d) => !d.removed && !known.has(d.mdid)).map((d) => d.mdid)
+  }
+
+  async removeDevice(mdid: string): Promise<void> {
     await this.call('DELETE', `/devices/${mdid}`).catch((err: unknown) => {
       if (!isApiError(err, 'not_found')) throw err
     })
   }
 
-  /** Replaces the member secret, so a removed device can no longer sign in to the space. */
+  /**
+   * Replaces the member secret, so a removed device can no longer sign in to the space. The
+   * keyring holds both until the server has the new one. If another device was faster, its
+   * secret stays.
+   */
   async rotateSecret(): Promise<void> {
-    const secret = randomKey()
-    await this.host.keyring.updateSpace(this.spaceId, (cur) =>
-      cur ? { ...cur, secrets: [secret, cur.secrets[0]!] } : null,
-    )
-    await this.call('PUT', '/secret', { secretHash: hashSecret(secret) })
     this.token = null
-    await this.host.keyring.updateSpace(this.spaceId, (cur) =>
-      cur ? { ...cur, secrets: [secret] } : null,
-    )
+    await this.getToken()
+    const old = this.secret!
+    const secret = randomKey()
+    const change = (edit: (secrets: string[]) => string[]) =>
+      this.host.keyring.updateSpace(this.spaceId, (cur) =>
+        cur ? { ...cur, secrets: edit(cur.secrets) } : null,
+      )
+    await change((s) => [secret, ...s.filter((x) => x !== old).slice(0, 2), old])
+    try {
+      await this.call('PUT', '/secret', { from: hashSecret(old), secretHash: hashSecret(secret) })
+    } catch (err) {
+      if (!isApiError(err, 'conflict')) throw err
+      await change((s) => s.filter((x) => x !== secret))
+      return
+    }
+    this.token = null
+    await change((s) => s.filter((x) => x !== old))
   }
 }

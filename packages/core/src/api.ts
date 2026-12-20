@@ -41,7 +41,9 @@ import {
   SetRoleRequest,
   SpaceAuthRequest,
   SpaceTicketRequest,
-  WrappedKeyRequest,
+  UnlockKind,
+  UnlockPutRequest,
+  RenewKeyRequest,
   fromBase64Url,
   randomId,
 } from '@exedra/protocol'
@@ -294,9 +296,13 @@ export function createApi(deps: ApiDeps) {
       sessionExpiresAt: clock.now() + config.sessionTtlMs,
       challengeHash: await sha256(t.c),
     })
-    return json({ accountId: t.a, deviceId: t.d, newDevice: true, wrappedKey: null }, 200, {
-      'Set-Cookie': await issueSession(t.a!, t.d!, sessionId),
-    })
+    return json(
+      { accountId: t.a, deviceId: t.d, newDevice: true, wrappedKey: null, keyEpoch: 0 },
+      200,
+      {
+        'Set-Cookie': await issueSession(t.a!, t.d!, sessionId),
+      },
+    )
   })
 
   route('POST', '/account/login/options', 'none', async (c) => {
@@ -348,9 +354,7 @@ export function createApi(deps: ApiDeps) {
   route('POST', '/account/links', 'session', async (c) => {
     const body = await c.body(LinkCreateRequest)
     const linkId = randomId()
-    const { expiresAt } = await dir
-      .account(c.session.accountId)
-      .createLink({ linkId, proofHash: body.proofHash, transfer: body.transfer })
+    const { expiresAt } = await dir.account(c.session.accountId).createLink({ linkId, ...body })
     return json({ linkId, expiresAt })
   })
 
@@ -396,7 +400,7 @@ export function createApi(deps: ApiDeps) {
       expectedRpId: c.rpId,
     })
     const sessionId = randomId()
-    const { transfer } = await dir.account(body.accountId).addLinkedDevice({
+    const { transfer, keyEpoch } = await dir.account(body.accountId).addLinkedDevice({
       linkId: body.linkId,
       proofHash: await hashSecret(body.proof),
       deviceId: t.d!,
@@ -411,6 +415,7 @@ export function createApi(deps: ApiDeps) {
       deviceId: t.d,
       credentialId: credential.id,
       transfer,
+      keyEpoch,
     }
     return json(result, 200, {
       'Set-Cookie': await issueSession(body.accountId, t.d!, sessionId),
@@ -447,24 +452,26 @@ export function createApi(deps: ApiDeps) {
     return json({ ok: true }, 200, extra)
   })
 
-  route('PUT', '/account/wrapped-key', 'session', async (c) => {
-    const body = await c.body(WrappedKeyRequest)
-    await dir
-      .account(c.session.accountId)
-      .setWrappedKey({ credentialId: c.session.credentialId, data: body.data })
+  route('PUT', '/account/unlock/:kind', 'session', async (c) => {
+    const kind = UnlockKind.safeParse(c.params[0])
+    if (!kind.success) fail(ErrorCode.notFound)
+    const body = await c.body(UnlockPutRequest)
+    const { credentialId, deviceId } = c.session
+    return json(
+      await dir
+        .account(c.session.accountId)
+        .setUnlock({ ...body, kind: kind.data, credentialId, deviceId }),
+    )
+  })
+
+  route('DELETE', '/account/unlock/recovery', 'session', async (c) => {
+    await dir.account(c.session.accountId).removeRecovery()
     return json({ ok: true })
   })
 
-  route('PUT', '/account/recovery-key', 'session', async (c) => {
-    const body = await c.body(WrappedKeyRequest)
-    await dir.account(c.session.accountId).setRecoveryKey({ data: body.data })
-    return json({ ok: true })
-  })
-
-  route('DELETE', '/account/recovery-key', 'session', async (c) => {
-    await dir.account(c.session.accountId).setRecoveryKey({ data: null })
-    return json({ ok: true })
-  })
+  route('POST', '/account/renew-key', 'session', async (c) =>
+    json(await dir.account(c.session.accountId).renewKey(await c.body(RenewKeyRequest))),
+  )
 
   route('GET', '/account/keyring', 'session', async (c) =>
     json(await dir.account(c.session.accountId).keyring()),
@@ -478,7 +485,9 @@ export function createApi(deps: ApiDeps) {
   })
 
   route('DELETE', '/account/keyring/:id', 'session', async (c) => {
-    await dir.account(c.session.accountId).deleteKeyringItem({ id: id(c.params[0]) })
+    const epoch = Number(c.url.searchParams.get('epoch') ?? NaN)
+    if (!Number.isSafeInteger(epoch)) fail(ErrorCode.badRequest)
+    await dir.account(c.session.accountId).deleteKeyringItem({ id: id(c.params[0]), epoch })
     return json({ ok: true })
   })
 
@@ -611,7 +620,7 @@ export function createApi(deps: ApiDeps) {
 
   route('PUT', '/s/:id/secret', 'member', async (c) => {
     const body = await c.body(RotateSecretRequest)
-    await space(c).rotateSecret({ ...who(c), secretHash: body.secretHash })
+    await space(c).rotateSecret({ ...who(c), ...body })
     return json({ ok: true })
   })
 

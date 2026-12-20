@@ -7,43 +7,73 @@ import {
   type KeyringSpace,
   type LinkCreated,
   type SpaceKind,
+  type UnlockKind,
   fromBase64Url,
   randomId,
 } from '@exedra/protocol'
 import {
   type SafetyCode,
   buildLinkUrl,
+  createAccountKey,
   createLinkSecret,
   createSpaceGroup,
   createSpaceKey,
   hashSecret,
   inviteParts,
   inviteProofKey,
+  isLegacyCopy,
   joinProof,
   linkControlCode,
   linkProof,
   openInvitePreview,
   randomKey,
+  recoverySecret,
+  sealAccountKey,
   sealChannelName,
   sealLinkTransfer,
-  sealRecovery,
   sealMailbox,
   sealProfile,
   sealSpaceName,
   spaceTicketCommitment,
+  unlockKeys,
 } from '@exedra/crypto'
 import { watchActivity } from './activity.ts'
 import { api, isApiError, spaceRequest } from './api.ts'
 import type { SecureStore } from './db.ts'
+import { deviceLabel } from './device.ts'
 import { Keyring } from './keyring.ts'
 import { NotReadyError, SpaceClient, type SpaceHost, prepareMembership } from './space.ts'
 import { PushClient, closeNotifications } from './push.ts'
 import { SocketManager } from './socket.ts'
 import { type ChatMessage, navigate, store } from './store.ts'
+import {
+  type AccountSecrets,
+  RECOVERY,
+  deviceName,
+  openDeviceCopy,
+  prepareRenewal,
+} from './unlock.ts'
 
 /** How long a new keyring slot may point at a membership the server does not know yet. */
 const JOIN_GRACE_MS = 10 * 60_000
 const RETRY_MS = 5_000
+/** The device that removed another renews the account key itself; the others give it time. */
+const RENEW_DELAY_MS = 5_000
+const RENEW_ATTEMPTS = 5
+
+/** A way to unlock that was just used, whose copy of the account key may need an update. */
+export interface UsedUnlock {
+  kind: UnlockKind
+  name: string
+  secret: Uint8Array
+}
+
+export interface EngineHooks {
+  /** Keeps a renewed account key on this device. */
+  saveKey: (accountKey: Uint8Array, epoch: number) => Promise<void>
+  /** The account key was renewed, and this device cannot open the new one. */
+  locked: () => Promise<void>
+}
 
 /**
  * Client side of Exedra: holds the account key, the keyring and one SpaceClient per space. All
@@ -55,7 +85,11 @@ export class Engine implements SpaceHost {
   readonly accountId: string
   readonly deviceId: string
   readonly push: PushClient
-  private readonly accountKey: Uint8Array
+  private accountKey: Uint8Array
+  private readonly deviceSecret: Uint8Array
+  private readonly hooks: EngineHooks
+  private renewal: Promise<void> | null = null
+  private renewTimer: ReturnType<typeof setTimeout> | null = null
   private readonly clients = new Map<string, SpaceClient>()
   private readonly epochListeners = new Set<(spaceId: string) => void>()
   private readonly mailboxRunning = new Set<string>()
@@ -71,13 +105,17 @@ export class Engine implements SpaceHost {
 
   private constructor(
     db: SecureStore,
-    keyring: Keyring,
-    accountKey: Uint8Array,
+    secrets: AccountSecrets,
     account: AccountResponse,
+    hooks: EngineHooks,
   ) {
     this.db = db
-    this.keyring = keyring
-    this.accountKey = accountKey
+    this.accountKey = secrets.accountKey
+    this.deviceSecret = secrets.deviceSecret
+    this.hooks = hooks
+    this.keyring = new Keyring(secrets.accountKey, secrets.keyEpoch, async () =>
+      this.adoptKey(await api.get<AccountResponse>('')),
+    )
     this.accountId = account.accountId
     this.deviceId = account.deviceId
     this.push = new PushClient(account.pushKey, () => this.updatePush())
@@ -85,11 +123,14 @@ export class Engine implements SpaceHost {
 
   static async start(
     db: SecureStore,
-    accountKey: Uint8Array,
+    secrets: AccountSecrets,
     account: AccountResponse,
+    hooks: EngineHooks,
+    used: UsedUnlock[],
   ): Promise<Engine> {
-    const keyring = await Keyring.load(accountKey)
-    const engine = new Engine(db, keyring, accountKey, account)
+    const engine = new Engine(db, secrets, account, hooks)
+    const { keyring } = engine
+    await keyring.reload()
     try {
       keyring.getRoot()
     } catch {
@@ -108,6 +149,7 @@ export class Engine implements SpaceHost {
     keyring.onChange(() => void engine.onKeyringChange())
     engine.connect()
     void engine.push.start()
+    void engine.prepareDevice(account, used).catch(() => undefined)
     void engine.syncAll()
     return engine
   }
@@ -115,6 +157,7 @@ export class Engine implements SpaceHost {
   stop(): void {
     this.stopped = true
     this.stopWatching?.()
+    if (this.renewTimer) clearTimeout(this.renewTimer)
     for (const timer of this.retries.values()) clearTimeout(timer)
     this.retries.clear()
     this.sockets?.close()
@@ -149,8 +192,13 @@ export class Engine implements SpaceHost {
 
   // ---------- Account ----------
 
-  async refreshAccount(account?: AccountResponse): Promise<void> {
+  async refreshAccount(account?: AccountResponse): Promise<AccountResponse> {
     const acc = account ?? (await api.get<AccountResponse>(''))
+    if (acc.keyEpoch > this.keyring.epoch) {
+      await this.adoptKey(acc)
+      await this.reloadKeyring()
+    }
+    if (acc.keyStale) this.renewSoon()
     const devices = []
     for (const d of acc.devices) {
       const label = d.label ? await this.keyring.keys.openLabel(d.label).catch(() => '') : ''
@@ -172,6 +220,7 @@ export class Engine implements SpaceHost {
         recoveryCode: acc.recoveryKey !== null,
       },
     })
+    return acc
   }
 
   async setDisplayName(name: string): Promise<void> {
@@ -183,28 +232,28 @@ export class Engine implements SpaceHost {
     }
   }
 
-  /** Removes another device and locks it out of every space this account belongs to. */
+  /**
+   * Removes a device, renews the account key and locks the device out of every space. When this
+   * device removes itself, the others do the rest.
+   */
   async removeDevice(deviceId: string): Promise<void> {
     await api.del(`/devices/${deviceId}`)
-    for (const client of this.clients.values()) {
-      try {
-        await client.removeAccountDevice(deviceId)
-        await client.rotateSecret()
-        void client.sync()
-      } catch {
-        // The space may be gone; the next sync sorts it out.
-      }
-    }
-    await this.refreshAccount()
+    if (deviceId !== this.deviceId) await this.renewAndLockOut()
   }
 
   /** Creates a one-time link that hands the account key to a new device. */
   async createLink(): Promise<{ url: string; code: string; expiresAt: number }> {
     const secret = createLinkSecret()
-    const transfer = await sealLinkTransfer(secret, this.accountId, this.accountKey)
-    const res = await api.post<LinkCreated>('/links', {
-      proofHash: hashSecret(linkProof(secret)),
-      transfer,
+    const create = async () =>
+      api.post<LinkCreated>('/links', {
+        epoch: this.keyring.epoch,
+        proofHash: hashSecret(linkProof(secret)),
+        transfer: await sealLinkTransfer(secret, this.accountId, this.accountKey),
+      })
+    const res = await create().catch(async (err: unknown) => {
+      if (!isApiError(err, 'conflict')) throw err
+      await this.reloadKeyring()
+      return create()
     })
     const url = buildLinkUrl(location.origin, {
       accountId: this.accountId,
@@ -216,15 +265,154 @@ export class Engine implements SpaceHost {
 
   /** Makes this recovery code the only valid one. The server receives only the sealed key. */
   async setRecoveryCode(code: string): Promise<void> {
-    const data = await sealRecovery(code, this.accountId, this.accountKey)
-    await api.put('/recovery-key', { data })
-    store.set((s) => (s.notice === 'notice.noPrf' ? { notice: null } : {}))
+    await this.putUnlock({ kind: 'recovery', name: RECOVERY, secret: recoverySecret(code) })
+    store.set((s) =>
+      s.notice === 'notice.noPrf' || s.notice === 'notice.unlockLost' ? { notice: null } : {},
+    )
     await this.refreshAccount()
   }
 
   async removeRecoveryCode(): Promise<void> {
-    await api.del('/recovery-key')
+    await api.del('/unlock/recovery')
+    await this.keyring.removeUnlock(RECOVERY).catch(() => undefined)
     await this.refreshAccount()
+  }
+
+  /** Whether removing this device also ends the recovery code, because it may have kept it. */
+  endsRecoveryCode(deviceId: string): boolean {
+    if (!store.get().account?.recoveryCode) return false
+    const by = this.keyring.getUnlock(RECOVERY)?.by
+    return !by || by === deviceId
+  }
+
+  // ---------- Account key ----------
+
+  /** Makes sure that this device, and whatever just unlocked it, also opens the next key. */
+  private async prepareDevice(account: AccountResponse, used: UsedUnlock[]): Promise<void> {
+    if (!account.devices.find((d) => d.id === this.deviceId)?.label) {
+      const label = await this.keyring.keys.sealLabel(deviceLabel())
+      await api.put('/device-label', { label }).catch(() => undefined)
+    }
+    const copies = {
+      device: account.deviceKey,
+      passkey: account.wrappedKey,
+      recovery: account.recoveryKey,
+    }
+    for (const unlock of [this.ownUnlock(), ...used]) {
+      const copy = copies[unlock.kind]
+      const known = this.keyring.getUnlock(unlock.name)
+      const { pub } = await unlockKeys(unlock.secret)
+      if (copy && !isLegacyCopy(copy) && known?.pub === pub) continue
+      await this.putUnlock(unlock)
+    }
+  }
+
+  private ownUnlock(): UsedUnlock {
+    return { kind: 'device', name: deviceName(this.deviceId), secret: this.deviceSecret }
+  }
+
+  private async putUnlock({ kind, name, secret }: UsedUnlock): Promise<void> {
+    const keys = await unlockKeys(secret)
+    await this.keyring.putUnlock(
+      kind,
+      { v: 2, t: 'unlock', name, ...keys, by: this.deviceId },
+      (epoch) => sealAccountKey(keys, { name, epoch }, this.accountKey),
+    )
+  }
+
+  private async useKey(accountKey: Uint8Array, epoch: number): Promise<void> {
+    await this.hooks.saveKey(accountKey, epoch)
+    this.accountKey = accountKey
+    this.keyring.setKey(accountKey, epoch)
+  }
+
+  /** Takes over a key that another device renewed. An older one than ours is never accepted. */
+  private async adoptKey(account: AccountResponse): Promise<void> {
+    if (account.keyEpoch === this.keyring.epoch) return
+    const key =
+      account.keyEpoch > this.keyring.epoch
+        ? await openDeviceCopy(account, this.deviceSecret)
+        : null
+    if (!key) {
+      await this.hooks.locked()
+      throw new Error('locked')
+    }
+    await this.useKey(key, account.keyEpoch)
+  }
+
+  private renewSoon(): void {
+    if (this.renewTimer || this.renewal || this.stopped) return
+    this.renewTimer = setTimeout(
+      () => {
+        this.renewTimer = null
+        if (!this.stopped) void this.renewAndLockOut().catch(() => this.renewSoon())
+      },
+      RENEW_DELAY_MS * (1 + Math.random()),
+    )
+  }
+
+  /** Gives the account a new key if a device was removed since the last one. */
+  private renewKey(): Promise<void> {
+    this.renewal ??= this.renew().finally(() => {
+      this.renewal = null
+    })
+    return this.renewal
+  }
+
+  private async renew(): Promise<void> {
+    for (let attempt = 0; attempt < RENEW_ATTEMPTS; attempt++) {
+      const account = await api.get<AccountResponse>('')
+      await this.adoptKey(account)
+      if (!account.keyStale) return
+      // If the answer to the renewal gets lost, this device opens the new key like the others.
+      const own = this.ownUnlock()
+      if (!this.keyring.getUnlock(own.name)) await this.putUnlock(own)
+      await this.keyring.reload()
+      const next = createAccountKey()
+      const { request, lostUnlock } = await prepareRenewal(this.keyring, account, next)
+      try {
+        await api.post('/renew-key', request)
+      } catch (err) {
+        if (!isApiError(err, 'conflict')) throw err
+        continue
+      }
+      await this.useKey(next, account.keyEpoch + 1)
+      await this.keyring.reload()
+      if (lostUnlock) store.set({ notice: 'notice.unlockLost' })
+      return
+    }
+    throw new Error('keyring busy')
+  }
+
+  /**
+   * The account key comes first: the new member secrets and space keys must never be stored
+   * under a key that the removed device knows.
+   */
+  private async renewAndLockOut(): Promise<void> {
+    await this.renewKey()
+    const account = await this.refreshAccount()
+    for (const client of [...this.clients.values()]) {
+      try {
+        await client.refresh()
+        await this.lockOut(client, account)
+      } catch {
+        // The space may be gone; the next sync sorts it out.
+      }
+    }
+  }
+
+  /** Removes this account's former devices from a space. Runs with every sync, so none is missed. */
+  private async lockOut(client: SpaceClient, account?: AccountResponse): Promise<void> {
+    const strangers = (devices: { id: string }[]) => client.strangers(devices.map((d) => d.id))
+    if (strangers(account?.devices ?? store.get().account?.devices ?? []).length === 0) return
+    // A device that was linked a moment ago is only missing from an outdated list.
+    const current = account ?? (await this.refreshAccount())
+    const gone = strangers(current.devices)
+    if (gone.length === 0) return
+    if (current.keyStale) await this.renewKey()
+    await client.rotateSecret()
+    for (const mdid of gone) await client.removeDevice(mdid)
+    void client.sync().catch(() => undefined)
   }
 
   async deleteAccount(): Promise<void> {
@@ -288,6 +476,7 @@ export class Engine implements SpaceHost {
   private async syncSpace(client: SpaceClient): Promise<void> {
     try {
       await client.sync()
+      await this.lockOut(client).catch(() => undefined)
       await client.updatePush(this.push.keys).catch(() => undefined)
       await this.processMailbox(client.spaceId)
     } catch (err) {

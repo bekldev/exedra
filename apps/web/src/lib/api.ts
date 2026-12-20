@@ -17,6 +17,9 @@ interface RequestOptions {
   token?: string
 }
 
+/** Several devices of one person share a limit and may all react to the same event. */
+const RATE_LIMIT_RETRIES = 4
+
 async function request<T>(
   method: string,
   url: string,
@@ -27,15 +30,20 @@ async function request<T>(
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   if (options.token) headers.Authorization = `Bearer ${options.token}`
   let res: Response
-  try {
-    res = await fetch(url, {
-      method,
-      credentials: options.token === undefined ? 'same-origin' : 'omit',
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    })
-  } catch {
-    throw new ApiError(0, 'network')
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await fetch(url, {
+        method,
+        credentials: options.token === undefined ? 'same-origin' : 'omit',
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+    } catch {
+      throw new ApiError(0, 'network')
+    }
+    // The server refuses before it does anything, so trying again is safe for every request.
+    if (res.status !== 429 || attempt >= RATE_LIMIT_RETRIES) break
+    await new Promise((r) => setTimeout(r, 2 ** attempt * 500 * (1 + Math.random())))
   }
   const text = await res.text()
   let data: unknown

@@ -3,8 +3,9 @@ import { context, derive, hash, mac, open, randomBytes, seal } from './primitive
 
 /*
  * The account key (AK) is 32 random bytes that only the person's devices know. It encrypts the
- * keyring on the server. A passkey with the WebAuthn PRF extension can unwrap it on any device,
- * otherwise a device that already has it passes it on through a link.
+ * keyring on the server. A passkey with the WebAuthn PRF extension can unlock it on any device
+ * (see unlock.ts), otherwise a device that already has it passes it on through a link. When a
+ * device is removed, the account gets a new key.
  */
 
 /** PRF input for every Exedra passkey. Fixed, so any device can ask the authenticator for it. */
@@ -14,6 +15,11 @@ export function createAccountKey(): Uint8Array {
   return randomBytes(32)
 }
 
+export function passkeySecret(prfOutput: Uint8Array): Uint8Array {
+  return derive(prfOutput, 'exedra passkey unlock v2')
+}
+
+/** The previous format, which cannot be renewed. Only opened, and replaced at the next sign-in. */
 export async function wrapAccountKey(
   prfOutput: Uint8Array,
   accountKey: Uint8Array,

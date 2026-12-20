@@ -3,6 +3,8 @@ import {
   type AccountResponse,
   type DeviceInfo,
   type KeyringItem,
+  type RenewKeyRequest,
+  type UnlockKind,
   ErrorCode,
   LIMITS,
   fromBase64Url,
@@ -27,6 +29,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS used_challenges (hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS keyring (id TEXT PRIMARY KEY, version INTEGER NOT NULL, data BLOB NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS links (id TEXT PRIMARY KEY, proof_hash TEXT NOT NULL, transfer TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS device_keys (device_id TEXT PRIMARY KEY, data TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS tickets (day INTEGER PRIMARY KEY, n INTEGER NOT NULL)`,
 ]
 
@@ -51,6 +54,20 @@ export class AccountActor {
 
   private meta(key: string): string | undefined {
     return one(this.env.sql.exec<{ v: string }>(`SELECT v FROM meta WHERE k = ?`, key))?.v
+  }
+
+  private setMeta(key: string, value: string | null): void {
+    if (value === null) this.env.sql.exec(`DELETE FROM meta WHERE k = ?`, key)
+    else this.env.sql.exec(`INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)`, key, value)
+  }
+
+  private keyEpoch(): number {
+    return Number(this.meta('key_epoch') ?? 0)
+  }
+
+  /** Nothing sealed with an earlier account key may be stored after a renewal. */
+  private requireEpoch(epoch: number): void {
+    if (epoch !== this.keyEpoch()) fail(ErrorCode.conflict)
   }
 
   private requireAccount(): string {
@@ -181,7 +198,7 @@ export class AccountActor {
     expiresAt: number
     deviceId?: string | undefined
     newDeviceId: string
-  }): { deviceId: string; newDevice: boolean; wrappedKey: string | null } {
+  }): { deviceId: string; newDevice: boolean; wrappedKey: string | null; keyEpoch: number } {
     return this.env.sql.transaction(() => {
       this.requireAccount()
       const credential = this.getCredential({ credentialId: input.credentialId })
@@ -209,7 +226,12 @@ export class AccountActor {
         challengeHash: input.challengeHash,
       })
       if (newDevice) this.deliver({ event: { v: 2, type: 'account_changed' } })
-      return { deviceId, newDevice, wrappedKey: this.wrappedKeyOf(credential.id) }
+      return {
+        deviceId,
+        newDevice,
+        wrappedKey: this.wrappedKeyOf(credential.id),
+        keyEpoch: this.keyEpoch(),
+      }
     })
   }
 
@@ -253,12 +275,21 @@ export class AccountActor {
         createdAt: asNumber(r.created_at),
         lastSeenDay: asNumber(r.last_seen_day),
       }))
+    const own = one(
+      this.env.sql.exec(`SELECT data FROM device_keys WHERE device_id = ?`, input.deviceId),
+    )
     return {
       accountId,
       deviceId: input.deviceId,
       devices,
+      keyEpoch: this.keyEpoch(),
+      keyStale: this.meta('key_stale') !== undefined,
       wrappedKey: this.wrappedKeyOf(input.credentialId),
+      deviceKey: own ? asString(own.data) : null,
       recoveryKey: this.meta('recovery_key') ?? null,
+      passkeys: this.env.sql
+        .exec(`SELECT id FROM credentials WHERE wrapped_key IS NOT NULL`)
+        .map((r) => asString(r.id)),
     }
   }
 
@@ -268,29 +299,91 @@ export class AccountActor {
     this.deliver({ event: { v: 2, type: 'account_changed' } })
   }
 
-  /** Stores the account key wrapped with this passkey's PRF output. */
-  setWrappedKey(input: { credentialId: string; data: string }): void {
+  // ---------- Account key ----------
+
+  /** Stores the account key sealed for this passkey, this device or a recovery code. */
+  setUnlock(input: {
+    kind: UnlockKind
+    credentialId: string
+    deviceId: string
+    epoch: number
+    data: string
+    item: { id: string; version: number; data: string }
+  }): { version: number } {
     this.requireAccount()
+    const version = this.env.sql.transaction(() => {
+      this.requireEpoch(input.epoch)
+      if (input.kind === 'recovery') this.setMeta('recovery_key', input.data)
+      else if (input.kind === 'device') this.setDeviceKey(input.deviceId, input.data)
+      else this.setWrappedKey(input.credentialId, input.data)
+      return this.putItem(input.item.id, input.item.version, input.item.data)
+    })
+    this.deliver({ event: { v: 2, type: 'keyring_changed', id: input.item.id } })
+    this.deliver({ event: { v: 2, type: 'account_changed' } })
+    return { version }
+  }
+
+  private setWrappedKey(credentialId: string, data: string): void {
+    this.env.sql.exec(`UPDATE credentials SET wrapped_key = ? WHERE id = ?`, data, credentialId)
+  }
+
+  private setDeviceKey(deviceId: string, data: string): void {
     this.env.sql.exec(
-      `UPDATE credentials SET wrapped_key = ? WHERE id = ?`,
-      input.data,
-      input.credentialId,
+      `INSERT OR REPLACE INTO device_keys (device_id, data) SELECT id, ? FROM devices WHERE id = ?`,
+      data,
+      deviceId,
     )
   }
 
-  /** Stores the account key sealed with a recovery code, replacing the previous one; null removes it. */
-  setRecoveryKey(input: { data: string | null }): void {
+  removeRecovery(): void {
     this.requireAccount()
-    if (input.data === null) this.env.sql.exec(`DELETE FROM meta WHERE k = 'recovery_key'`)
-    else {
-      this.env.sql.exec(`INSERT OR REPLACE INTO meta (k, v) VALUES ('recovery_key', ?)`, input.data)
-    }
+    this.setMeta('recovery_key', null)
     this.deliver({ event: { v: 2, type: 'account_changed' } })
   }
 
   /**
+   * Replaces everything sealed with the account key in one step, so it never exists in a mix of
+   * old and new. Whatever the request leaves out ends here: copies for removed devices, links
+   * that hand over the old key and keyring items nobody can open.
+   */
+  renewKey(input: RenewKeyRequest): { epoch: number } {
+    this.requireAccount()
+    const epoch = this.env.sql.transaction(() => {
+      this.requireEpoch(input.epoch)
+      const seen = new Map(input.seen.map((s) => [s.id, s.version]))
+      const stored = this.env.sql.exec(`SELECT id, version FROM keyring`)
+      if (
+        stored.length !== seen.size ||
+        stored.some((r) => seen.get(asString(r.id)) !== asNumber(r.version))
+      ) {
+        fail(ErrorCode.conflict)
+      }
+      this.env.sql.exec(`DELETE FROM keyring`)
+      for (const item of input.items) this.putItem(item.id, 0, item.data)
+      for (const { id, label } of input.labels) {
+        this.env.sql.exec(`UPDATE devices SET label = ? WHERE id = ?`, label, id)
+      }
+      this.env.sql.exec(`DELETE FROM device_keys`)
+      for (const { id, data } of input.devices) this.setDeviceKey(id, data)
+      this.env.sql.exec(`UPDATE credentials SET wrapped_key = NULL`)
+      for (const { id, data } of input.passkeys) this.setWrappedKey(id, data)
+      // A code that was removed in the meantime must not come back.
+      if (this.meta('recovery_key') !== undefined) this.setMeta('recovery_key', input.recovery)
+      this.env.sql.exec(`DELETE FROM links`)
+      this.setMeta('key_stale', null)
+      this.setMeta('key_epoch', String(input.epoch + 1))
+      return input.epoch + 1
+    })
+    this.deliver({ event: { v: 2, type: 'account_changed' } })
+    return { epoch }
+  }
+
+  // ---------- Devices ----------
+
+  /**
    * Signs a device out everywhere. Passkeys created on that device are deleted too, unless
-   * another device signs in with them (a synced passkey) or no other device would remain.
+   * another device signs in with them (a synced passkey) or no other device would remain. The
+   * device may have kept the account key, so one of the others has to renew it.
    */
   removeDevice(input: { deviceId: string }): void {
     this.requireAccount()
@@ -300,6 +393,8 @@ export class AccountActor {
     this.env.sql.transaction(() => {
       this.env.sql.exec(`DELETE FROM devices WHERE id = ?`, input.deviceId)
       this.env.sql.exec(`DELETE FROM sessions WHERE device_id = ?`, input.deviceId)
+      this.env.sql.exec(`DELETE FROM device_keys WHERE device_id = ?`, input.deviceId)
+      this.setMeta('key_stale', '1')
       if (this.deviceCount() > 0) {
         this.env.sql.exec(
           `DELETE FROM credentials WHERE device_id = ? AND id NOT IN (SELECT credential_id FROM sessions)`,
@@ -322,9 +417,10 @@ export class AccountActor {
 
   // ---------- Keyring ----------
 
-  keyring(): { items: KeyringItem[] } {
+  keyring(): { epoch: number; items: KeyringItem[] } {
     this.requireAccount()
     return {
+      epoch: this.keyEpoch(),
       items: this.env.sql.exec(`SELECT id, version, data FROM keyring ORDER BY id`).map((r) => ({
         id: asString(r.id),
         version: asNumber(r.version),
@@ -334,8 +430,11 @@ export class AccountActor {
   }
 
   /** Writes an item if nobody changed it since `version`, so concurrent devices cannot clobber it. */
-  putKeyringItem(input: { id: string; version: number; data: string }): { version: number } {
+  putKeyringItem(input: { id: string; epoch: number; version: number; data: string }): {
+    version: number
+  } {
     this.requireAccount()
+    this.requireEpoch(input.epoch)
     const version = this.env.sql.transaction(() =>
       this.putItem(input.id, input.version, input.data),
     )
@@ -343,18 +442,20 @@ export class AccountActor {
     return { version }
   }
 
-  deleteKeyringItem(input: { id: string }): void {
+  deleteKeyringItem(input: { id: string; epoch: number }): void {
     this.requireAccount()
+    this.requireEpoch(input.epoch)
     this.env.sql.exec(`DELETE FROM keyring WHERE id = ?`, input.id)
     this.deliver({ event: { v: 2, type: 'keyring_changed', id: input.id } })
   }
 
   // ---------- Links ----------
 
-  createLink(input: { linkId: string; proofHash: string; transfer: string }): {
+  createLink(input: { linkId: string; epoch: number; proofHash: string; transfer: string }): {
     expiresAt: number
   } {
     this.requireAccount()
+    this.requireEpoch(input.epoch)
     const now = this.env.clock.now()
     this.env.sql.exec(`DELETE FROM links WHERE expires_at < ?`, now)
     const expiresAt = now + this.env.config.linkTtlMs
@@ -387,6 +488,7 @@ export class AccountActor {
   /** A new device with its own passkey joins through a link and receives the sealed account key. */
   addLinkedDevice(input: NewSession & { linkId: string; proofHash: string }): {
     transfer: string
+    keyEpoch: number
   } {
     const transfer = this.env.sql.transaction(() => {
       this.checkLink(input)
@@ -399,15 +501,18 @@ export class AccountActor {
       return transfer
     })
     this.deliver({ event: { v: 2, type: 'account_changed' } })
-    return { transfer }
+    return { transfer, keyEpoch: this.keyEpoch() }
   }
 
   /** A signed-in device that lacks the account key fetches it through a link. */
-  claimLink(input: { linkId: string; proofHash: string }): { transfer: string } {
+  claimLink(input: { linkId: string; proofHash: string }): {
+    transfer: string
+    keyEpoch: number
+  } {
     this.requireAccount()
     const transfer = this.openLink(input.linkId, input.proofHash)
     this.env.sql.exec(`DELETE FROM links WHERE id = ?`, input.linkId)
-    return { transfer }
+    return { transfer, keyEpoch: this.keyEpoch() }
   }
 
   // ---------- Space tickets ----------
