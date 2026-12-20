@@ -21,6 +21,7 @@ import { api, isApiError, onUnauthorized } from './api.ts'
 import { SecureStore } from './db.ts'
 import { deviceLabel } from './device.ts'
 import { Engine } from './engine.ts'
+import { dropSubscription, resetPushChoice } from './push.ts'
 import { emptyState, store } from './store.ts'
 
 type CreationOptions = Parameters<typeof startRegistration>[0]['optionsJSON']
@@ -138,7 +139,10 @@ async function adoptLocal(
   const local = await openDb()
   const known = await local.get<LocalAccount>(ACCOUNT_SLOT)
   const sameAccount = known?.accountId === accountId
-  if (!known || !sameAccount || known.deviceId !== deviceId) await local.deletePrefix('')
+  if (!known || !sameAccount || known.deviceId !== deviceId) {
+    if (known) await dropSubscription()
+    await local.deletePrefix('')
+  }
   const key = accountKey ?? (sameAccount ? (known?.accountKey ?? null) : null)
   await local.put(ACCOUNT_SLOT, { accountId, deviceId, accountKey: key } satisfies LocalAccount)
   return key
@@ -201,6 +205,7 @@ export async function register(displayName: string): Promise<void> {
     keyring: [{ id: rootId, data: await keys.sealItem(rootId, encodeJson(root)) }],
   })
   await adoptLocal(res.accountId, res.deviceId, accountKey)
+  resetPushChoice()
   if (!prf) store.set({ notice: 'notice.noPrf' })
   await startEngine(accountKey)
 }
@@ -308,6 +313,7 @@ async function finishUnlock(account: AccountResponse, accountKey: Uint8Array): P
 /** Signs out and removes the account key and all space data from this browser. */
 export async function logout(): Promise<void> {
   await api.post('/logout').catch(() => undefined)
+  await dropSubscription()
   engine?.stop()
   engine = null
   const local = await openDb()
@@ -322,6 +328,7 @@ export async function logout(): Promise<void> {
 
 /** Deletes the account on the server and every local record in this browser. */
 export async function deleteAccount(): Promise<void> {
+  await dropSubscription()
   if (engine) await engine.deleteAccount()
   else {
     await api.del('')
@@ -334,6 +341,7 @@ export async function deleteAccount(): Promise<void> {
 
 /** Removes this device's local keys after it was unlinked. */
 export async function forgetThisDevice(): Promise<void> {
+  await dropSubscription()
   if (engine) await engine.wipeLocal()
   else await (await openDb()).wipe()
   engine = null

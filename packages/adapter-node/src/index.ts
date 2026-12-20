@@ -13,6 +13,7 @@ import {
   type Directory,
   type MediaProvider,
   type PasskeyVerifier,
+  type PushSender,
   type SocketAttachment,
   type ServerEvent,
   type SocketHub,
@@ -20,6 +21,7 @@ import {
   type SqlValue,
   createActor,
   createApi,
+  createWebPushSender,
   invokeActor,
   unwrapRpc,
 } from '@exedra/core'
@@ -94,6 +96,11 @@ class NodeSocketHub implements SocketHub {
     for (const { attachment } of this.sockets.values()) if (!filter || filter(attachment)) n++
     return n
   }
+
+  setActive(connId: string, active: boolean): void {
+    const socket = this.sockets.get(connId)
+    if (socket) socket.attachment.active = active
+  }
 }
 
 interface Instance {
@@ -118,6 +125,7 @@ export interface NodeAppOptions {
   config: CoreConfig
   verifier: PasskeyVerifier
   media?: MediaProvider
+  push?: PushSender
   /** Directory for SQLite files. Omit to keep everything in memory. */
   dataDir?: string
   /** Built web app to serve. Omit to serve only the API. */
@@ -134,6 +142,7 @@ export function createNodeApp(options: NodeAppOptions) {
   const now = options.now ?? (() => Date.now())
   const clock = { now }
   const media = options.media ?? unavailableMedia
+  const push = options.push ?? createWebPushSender(options.config.sessionSigningKey)
   const instances = new Map<string, Instance>()
 
   if (options.dataDir) mkdirSync(options.dataDir, { recursive: true })
@@ -161,6 +170,7 @@ export function createNodeApp(options: NodeAppOptions) {
       sockets,
       clock,
       media,
+      push,
       config: options.config,
       directory,
       scheduler: {
@@ -176,6 +186,9 @@ export function createNodeApp(options: NodeAppOptions) {
             Math.max(0, Math.min(at - now(), 2 ** 31 - 1)),
           )
           created.timer.unref()
+        },
+        background(work: Promise<void>) {
+          work.catch((err: unknown) => console.error('background work failed', (err as Error).name))
         },
       },
     }

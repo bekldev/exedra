@@ -243,7 +243,7 @@ export class AccountActor {
 
   // ---------- Account and devices ----------
 
-  account(input: { deviceId: string; credentialId: string }): AccountResponse {
+  account(input: { deviceId: string; credentialId: string }): Omit<AccountResponse, 'pushKey'> {
     const accountId = this.requireAccount()
     const devices: DeviceInfo[] = this.env.sql
       .exec(`SELECT id, label, created_at, last_seen_day FROM devices ORDER BY created_at`)

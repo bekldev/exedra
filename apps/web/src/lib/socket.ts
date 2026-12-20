@@ -1,4 +1,10 @@
-import { ACCOUNT_PREFIX, API_PREFIX, type AccountEvent, type SpaceEvent } from '@exedra/protocol'
+import {
+  ACCOUNT_PREFIX,
+  API_PREFIX,
+  type AccountEvent,
+  type SpaceClientEvent,
+  type SpaceEvent,
+} from '@exedra/protocol'
 
 const MAX_BACKOFF = 30_000
 /** Close codes after which reconnecting is pointless: revoked, removed, space deleted. */
@@ -32,6 +38,7 @@ class ReconnectingSocket<E> {
   }
 
   private async open(): Promise<void> {
+    this.timer = null
     if (this.closed) return
     let path: string | null
     try {
@@ -66,6 +73,18 @@ class ReconnectingSocket<E> {
     }
   }
 
+  send(data: unknown): void {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(data))
+  }
+
+  /** Reconnects now instead of after the current delay. */
+  wake(): void {
+    if (this.closed || !this.timer) return
+    clearTimeout(this.timer)
+    this.attempts = 0
+    void this.open()
+  }
+
   close(): void {
     this.closed = true
     if (this.timer) clearTimeout(this.timer)
@@ -88,6 +107,7 @@ export class SocketManager {
   private readonly account: ReconnectingSocket<AccountEvent>
   private readonly spaces = new Map<string, ReconnectingSocket<SpaceEvent>>()
   private accountOpen = false
+  private active = false
 
   private readonly source: SpaceSocketSource
 
@@ -117,19 +137,33 @@ export class SocketManager {
     }
     for (const id of wanted) {
       if (this.spaces.has(id)) continue
-      this.spaces.set(
-        id,
-        new ReconnectingSocket<SpaceEvent>(
-          async () => {
-            const token = await this.source.token(id)
-            return token ? `${API_PREFIX}/s/${id}/ws?token=${encodeURIComponent(token)}` : null
-          },
-          (e) => this.source.onEvent(id, e),
-          (_open, final) => {
-            if (final) this.source.onClosed(id)
-          },
-        ),
+      const socket = new ReconnectingSocket<SpaceEvent>(
+        async () => {
+          const token = await this.source.token(id)
+          return token ? `${API_PREFIX}/s/${id}/ws?token=${encodeURIComponent(token)}` : null
+        },
+        (e) => this.source.onEvent(id, e),
+        (open, final) => {
+          // A new connection counts as inactive until the device says otherwise.
+          if (open && this.active) this.report(socket)
+          if (final) this.source.onClosed(id)
+        },
       )
+      this.spaces.set(id, socket)
+    }
+  }
+
+  private report(socket: ReconnectingSocket<SpaceEvent>): void {
+    socket.send({ v: 2, type: 'active', active: this.active } satisfies SpaceClientEvent)
+  }
+
+  /** Tells every space whether this device is in use, so it needs no push. */
+  setActive(active: boolean): void {
+    this.active = active
+    if (active) this.account.wake()
+    for (const socket of this.spaces.values()) {
+      if (active) socket.wake()
+      this.report(socket)
     }
   }
 

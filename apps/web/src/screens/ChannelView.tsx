@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from 'react'
-import { Check, Menu, ShieldAlert, UserPlus, Users } from 'lucide-react'
+import { Bell, BellOff, Check, Menu, ShieldAlert, UserPlus, Users } from 'lucide-react'
 import { MAX_TEXT_LENGTH } from '@exedra/protocol'
 import { Avatar } from '../components/Avatar.tsx'
 import { type MessageKey, formatDay, formatTime, t } from '../i18n/index.ts'
@@ -120,6 +120,7 @@ export function ChannelView({
   const target = guild ? `#${channelName}` : dmName(spaceId)
   const canManage = space.myRole === 'owner' || space.myRole === 'admin'
   const ready = status === 'ready'
+  const muted = space.muted.includes('') || space.muted.includes(channelId)
   const newest = messages.length ? messages[messages.length - 1]!.seq : 0
 
   useLayoutEffect(() => {
@@ -168,6 +169,18 @@ export function ChannelView({
     }
   }
 
+  const toggleMuted = async () => {
+    try {
+      if (!muted) await engine.setMuted(spaceId, channelId, true)
+      // Whatever keeps this channel silent goes: its own mute and the one for the whole server.
+      else
+        for (const id of space.muted.filter((m) => m === '' || m === channelId))
+          await engine.setMuted(spaceId, id, false)
+    } catch (err) {
+      setError(errorKey(err))
+    }
+  }
+
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
@@ -205,6 +218,19 @@ export function ChannelView({
           </div>
         </div>
         <div className="actions">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t(muted ? 'push.unmute' : 'push.mute')}
+            title={t(muted ? 'push.unmute' : 'push.mute')}
+            onClick={() => void toggleMuted()}
+          >
+            {muted ? (
+              <BellOff size={16} strokeWidth={1.5} aria-hidden="true" />
+            ) : (
+              <Bell size={16} strokeWidth={1.5} aria-hidden="true" />
+            )}
+          </button>
           {dm && peer ? (
             <button
               type="button"

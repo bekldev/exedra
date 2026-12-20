@@ -7,10 +7,21 @@ import { useApp } from '../lib/store.ts'
 import { type Theme, applyTheme, getTheme } from '../lib/theme.ts'
 import { ConfirmDialog, LinkQrDialog, RecoveryCodeDialog } from './Dialogs.tsx'
 
+const PUSH_STATUS = {
+  starting: 'push.starting',
+  on: 'push.on',
+  off: 'push.off',
+  ask: 'push.off',
+  denied: 'push.denied',
+  install: 'push.install',
+  unsupported: 'push.unsupported',
+} as const
+
 export function Settings({ onMenu }: { onMenu: () => void }) {
   const lang = useLang()
   const engine = useEngine()
   const me = useApp((s) => s.account)!
+  const push = useApp((s) => s.push)
   const [theme, setThemeState] = useState<Theme>(getTheme())
   const [name, setName] = useState(me.displayName)
   const [newCode, setNewCode] = useState(false)
@@ -137,6 +148,39 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
                 <option value="dark">{t('settings.themeDark')}</option>
               </select>
             </div>
+          </section>
+
+          <section className="settings-section" aria-labelledby="settings-push">
+            <div>
+              <h2 id="settings-push" className="title-lg">
+                {t('push.title')}
+              </h2>
+              <p className="body-sm muted">{t('push.intro')}</p>
+            </div>
+            <p className="body-sm" role="status">
+              {t(PUSH_STATUS[push])}
+            </p>
+            {push === 'on' ? (
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void engine.push.disable()}
+                >
+                  {t('push.disable')}
+                </button>
+              </div>
+            ) : push === 'off' || push === 'ask' ? (
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void engine.push.enable()}
+                >
+                  {t('push.enable')}
+                </button>
+              </div>
+            ) : null}
           </section>
 
           <section className="settings-section" aria-labelledby="settings-devices">

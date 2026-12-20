@@ -8,6 +8,7 @@ import {
   type MailboxItem,
   type MemberRegistration,
   type MlsStatus,
+  type PushPayload,
   type Role,
   type SpaceChannel,
   type SpaceEvent,
@@ -20,6 +21,7 @@ import {
   DEFAULT_CIPHERSUITE,
   ErrorCode,
   LIMITS,
+  SpaceClientEvent,
   fromBase64Url,
   toBase64Url,
 } from '@exedra/protocol'
@@ -27,6 +29,7 @@ import type { ActorEnv } from '../actor.ts'
 import { fail } from '../errors.ts'
 import type { SocketAttachment } from '../ports.ts'
 import { TokenBuckets, asBytes, asNumber, asString, migrate, one } from '../util.ts'
+import { openPushAddress, pushContext } from '../webpush.ts'
 
 /*
  * One actor per space: a guild or a direct message. Members are known only by pseudonyms that
@@ -50,13 +53,20 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS invites (code_hash TEXT PRIMARY KEY, preview TEXT NOT NULL, key_index INTEGER NOT NULL, sealed_key TEXT NOT NULL, expires_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS mailbox (id INTEGER PRIMARY KEY AUTOINCREMENT, to_member TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS calls (channel_id TEXT PRIMARY KEY, participants TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS push (mdid TEXT PRIMARY KEY, address TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS push_queue (mdid TEXT NOT NULL, channel_id TEXT NOT NULL, PRIMARY KEY (mdid, channel_id))`,
+  `CREATE TABLE IF NOT EXISTS mutes (member_id TEXT NOT NULL, channel_id TEXT NOT NULL, PRIMARY KEY (member_id, channel_id))`,
 ]
 
 const CAN_MANAGE: Role[] = ['owner', 'admin']
 const ANY: Role[] = ['owner', 'admin', 'member']
 const MAX_ADDS_PER_COMMIT = 50
+/** Stands in for a channel id when someone wants to start a direct message. */
+const REQUEST = 'request'
 const MISSING_KEY_PACKAGE_GRACE_MS = 60_000
 const DAY = 86_400_000
+/** The free Cloudflare plan allows 50 outgoing requests per event; the rest waits for an alarm. */
+const PUSHES_PER_RUN = 40
 
 export interface Who {
   memberId: string
@@ -66,6 +76,9 @@ export interface Who {
 export class SpaceActor {
   private readonly limits = new TokenBuckets(120, 20)
   private readonly wsLimits = new TokenBuckets(30, 5)
+
+  /** When a device last got a push for a channel. Losing it only means one more push. */
+  private readonly pushedAt = new Map<string, number>()
 
   private readonly env: ActorEnv
 
@@ -245,6 +258,7 @@ export class SpaceActor {
     this.env.sql.exec(`DELETE FROM key_packages WHERE mdid = ?`, mdid)
     this.env.sql.exec(`DELETE FROM welcomes WHERE mdid = ?`, mdid)
     this.env.sql.exec(`DELETE FROM missing_kp WHERE mdid = ?`, mdid)
+    this.dropPush(mdid)
   }
 
   // ---------- Lifecycle ----------
@@ -426,6 +440,10 @@ export class SpaceActor {
       channels,
       invites,
       calls,
+      push: !!one(this.env.sql.exec(`SELECT 1 FROM push WHERE mdid = ?`, input.mdid)),
+      muted: this.env.sql
+        .exec(`SELECT channel_id FROM mutes WHERE member_id = ?`, input.memberId)
+        .map((r) => asString(r.channel_id)),
       mls: this.mlsStatus(input.mdid),
     }
   }
@@ -616,6 +634,7 @@ export class SpaceActor {
       )
       for (const mdid of mdids) this.dropDevice(mdid)
       this.env.sql.exec(`DELETE FROM mailbox WHERE to_member = ?`, memberId)
+      this.env.sql.exec(`DELETE FROM mutes WHERE member_id = ?`, memberId)
       this.setMeta('rotation_needed', 1)
     })
     this.env.sockets.send({ v: 2, type: 'space_removed' }, (a) => a.subject === memberId)
@@ -669,6 +688,8 @@ export class SpaceActor {
     if (count <= 1) fail(ErrorCode.forbidden)
     this.env.sql.exec(`DELETE FROM channels WHERE id = ?`, input.channelId)
     this.env.sql.exec(`DELETE FROM calls WHERE channel_id = ?`, input.channelId)
+    this.env.sql.exec(`DELETE FROM mutes WHERE channel_id = ?`, input.channelId)
+    this.env.sql.exec(`DELETE FROM push_queue WHERE channel_id = ?`, input.channelId)
     await this.env.directory.channel(input.channelId).destroy()
     this.broadcast({ v: 2, type: 'space_changed' })
   }
@@ -1052,6 +1073,7 @@ export class SpaceActor {
       this.now(),
     )
     this.env.sockets.send({ v: 2, type: 'mailbox' }, (a) => a.subject === input.to)
+    this.notify(REQUEST, (memberId) => memberId === input.to)
   }
 
   listMailbox(input: Who): { items: MailboxItem[] } {
@@ -1088,6 +1110,10 @@ export class SpaceActor {
   /** Channels publish their events through the space's sockets. */
   relay(input: { event: SpaceEvent }): void {
     this.broadcast(input.event)
+    if (input.event.type === 'message') {
+      const author = input.event.message.memberId
+      this.notify(input.event.channelId, (memberId) => memberId !== author)
+    }
   }
 
   setCall(input: { channelId: string; participants: CallParticipant[] }): void {
@@ -1130,10 +1156,148 @@ export class SpaceActor {
     }
   }
 
-  socketMessage(attachment: SocketAttachment, _data: string): void {
+  socketMessage(attachment: SocketAttachment, data: string): void {
     if (!this.wsLimits.take(attachment.connId, this.now())) {
       this.env.sockets.close((a) => a.connId === attachment.connId, 4008, 'rate limited')
+      return
     }
+    let raw: unknown
+    try {
+      raw = JSON.parse(data)
+    } catch {
+      return
+    }
+    const event = SpaceClientEvent.safeParse(raw)
+    if (!event.success) return
+    this.env.sockets.setActive(attachment.connId, event.data.active)
+    if (event.data.active) this.seen(attachment.subject)
+  }
+
+  // ---------- Notifications ----------
+
+  /** Saves or removes this device's push address, which the API sealed for this space. */
+  setPush(input: Who & { address: string | null }): void {
+    this.requireMember(input)
+    if (input.address === null) {
+      this.dropPush(input.mdid)
+    } else {
+      this.env.sql.exec(
+        `INSERT OR REPLACE INTO push (mdid, address, created_at) VALUES (?, ?, ?)`,
+        input.mdid,
+        input.address,
+        this.now(),
+      )
+    }
+  }
+
+  private dropPush(mdid: string): void {
+    this.env.sql.exec(`DELETE FROM push WHERE mdid = ?`, mdid)
+    this.env.sql.exec(`DELETE FROM push_queue WHERE mdid = ?`, mdid)
+  }
+
+  /** Mutes a channel, or the whole space with an empty channel id, on all of the member's devices. */
+  setMute(input: Who & { channelId: string; muted: boolean }): void {
+    this.requireMember(input)
+    if (input.channelId && !this.channelKind(input.channelId)) fail(ErrorCode.notFound)
+    this.env.sql.exec(
+      input.muted
+        ? `INSERT OR IGNORE INTO mutes (member_id, channel_id) VALUES (?, ?)`
+        : `DELETE FROM mutes WHERE member_id = ? AND channel_id = ?`,
+      input.memberId,
+      input.channelId,
+    )
+    this.env.sockets.send({ v: 2, type: 'space_changed' }, (a) => a.subject === input.memberId)
+  }
+
+  /** The member is using the app, so nothing is left to announce. */
+  private seen(memberId: string): void {
+    for (const row of this.env.sql.exec(`SELECT mdid FROM devices WHERE member_id = ?`, memberId)) {
+      const mdid = asString(row.mdid)
+      this.env.sql.exec(`DELETE FROM push_queue WHERE mdid = ?`, mdid)
+      for (const key of this.pushedAt.keys()) {
+        if (key.startsWith(`${mdid}:`)) this.pushedAt.delete(key)
+      }
+    }
+  }
+
+  /** Queues a push for every device of the chosen members who do not have the app open. */
+  private notify(channelId: string, chosen: (memberId: string) => boolean): void {
+    const now = this.now()
+    for (const row of this.env.sql.exec(
+      `SELECT p.mdid, d.member_id FROM push p JOIN devices d ON d.mdid = p.mdid WHERE NOT EXISTS (SELECT 1 FROM mutes m WHERE m.member_id = d.member_id AND m.channel_id IN ('', ?))`,
+      channelId,
+    )) {
+      const mdid = asString(row.mdid)
+      const memberId = asString(row.member_id)
+      if (!chosen(memberId)) continue
+      if (this.env.sockets.count((a) => a.subject === memberId && a.active === true) > 0) continue
+      const key = `${mdid}:${channelId}`
+      const last = this.pushedAt.get(key)
+      if (last !== undefined && now - last < this.env.config.pushIntervalMs) continue
+      this.pushedAt.set(key, now)
+      this.env.sql.exec(
+        `INSERT OR IGNORE INTO push_queue (mdid, channel_id) VALUES (?, ?)`,
+        mdid,
+        channelId,
+      )
+    }
+    this.env.scheduler.background(this.sendQueuedPushes())
+  }
+
+  private async sendQueuedPushes(): Promise<void> {
+    const batch = this.env.sql.exec(
+      `SELECT q.mdid, q.channel_id, p.address, p.created_at FROM push_queue q JOIN push p ON p.mdid = q.mdid LIMIT ?`,
+      PUSHES_PER_RUN,
+    )
+    if (batch.length === 0) return
+    const spaceId = this.spaceId()
+    const kind = this.kind()
+    for (const r of batch) {
+      this.env.sql.exec(
+        `DELETE FROM push_queue WHERE mdid = ? AND channel_id = ?`,
+        asString(r.mdid),
+        asString(r.channel_id),
+      )
+    }
+    if (this.env.sql.exec(`SELECT 1 FROM push_queue LIMIT 1`).length > 0) {
+      this.env.scheduler.setAlarm(this.now())
+    }
+    await Promise.all(
+      batch.map(async (r) => {
+        const mdid = asString(r.mdid)
+        const address = asString(r.address)
+        const channelId = asString(r.channel_id)
+        const payload: PushPayload =
+          channelId === REQUEST
+            ? { v: 2, type: 'request' }
+            : { v: 2, type: 'message', kind, spaceId, channelId }
+        const opened = await openPushAddress(
+          this.env.config.sessionSigningKey,
+          pushContext(spaceId, mdid),
+          address,
+        ).catch(() => null)
+        // An address that cannot be opened was sealed before the server's key changed.
+        const result = opened
+          ? await this.env.push
+              .send(opened, payload, { ttlSeconds: this.env.config.pushTtlSeconds })
+              .catch(() => 'failed' as const)
+          : 'gone'
+        if (result !== 'gone') return
+        // A new address may need a few seconds until the push service accepts it.
+        const { pushSettleMs, pushRetryMs } = this.env.config
+        if (opened && this.now() - Number(r.created_at) < pushSettleMs) {
+          this.env.sql.exec(
+            `INSERT OR IGNORE INTO push_queue (mdid, channel_id) SELECT mdid, ? FROM push WHERE mdid = ?`,
+            channelId,
+            mdid,
+          )
+          this.env.scheduler.setAlarm(this.now() + pushRetryMs)
+        } else {
+          // The device may have stored a new address in the meantime; that one stays.
+          this.env.sql.exec(`DELETE FROM push WHERE mdid = ? AND address = ?`, mdid, address)
+        }
+      }),
+    )
   }
 
   // ---------- Housekeeping ----------
@@ -1142,6 +1306,8 @@ export class SpaceActor {
   async alarm(): Promise<void> {
     if (!this.meta('space_id')) return
     const now = this.now()
+    this.env.scheduler.setAlarm(now + DAY)
+    await this.sendQueuedPushes()
     const cutoff = now - this.env.config.handshakeRetentionMs
     this.env.sql.exec(`DELETE FROM welcomes WHERE created_at < ?`, cutoff)
     this.env.sql.exec(`DELETE FROM handshake WHERE created_at < ?`, cutoff)
@@ -1153,6 +1319,5 @@ export class SpaceActor {
       `DELETE FROM mailbox WHERE created_at < ?`,
       now - this.env.config.handshakeRetentionMs,
     )
-    this.env.scheduler.setAlarm(now + DAY)
   }
 }

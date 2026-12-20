@@ -262,6 +262,10 @@ select {
   background: var(--ex-surface-container-low);
   font-size: 13px;
 }
+.banner .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .banner-error {
   background: var(--ex-error-container);
   color: var(--ex-on-error-container);
@@ -569,7 +573,7 @@ select {
   gap: var(--ex-space-sm);
   min-width: 0;
 }
-.account-bar .who span {
+.account-bar .who span:not(.avatar) {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1084,4 +1088,16 @@ select {
   .drawer-scrim {
     display: none;
   }
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: var(--ex-space-sm);
+  cursor: pointer;
+}
+.check input {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--ex-primary);
 }

@@ -5,6 +5,7 @@ import { type MessageKey, t, useLang } from '../i18n/index.ts'
 import { initials } from '../lib/device.ts'
 import { dmPeer, useDmName, useEngine, useNames, useVerified } from '../lib/hooks.ts'
 import { leaveCall, useActiveCall } from '../lib/activeCall.ts'
+import { markAsked, savePushTexts, shouldAsk } from '../lib/push.ts'
 import {
   type ChannelView as ChannelInfo,
   type SpaceView,
@@ -313,6 +314,56 @@ function DmSidebar() {
   )
 }
 
+/**
+ * Notifications are on by default, but browsers insist on asking, most of them only after a
+ * click. So the first click in the app brings up their question, whatever it was meant for.
+ */
+function PushPrompt() {
+  const engine = useEngine()
+  const push = useApp((s) => s.push)
+  const [open, setOpen] = useState(shouldAsk)
+
+  useEffect(() => {
+    if (push !== 'ask' || !open) return
+    const onClick = (e: MouseEvent) => {
+      if (e.target instanceof Element && e.target.closest('[data-push-prompt]')) return
+      setOpen(false)
+      void engine.push.enable()
+    }
+    document.addEventListener('click', onClick, { capture: true })
+    return () => document.removeEventListener('click', onClick, { capture: true })
+  }, [engine, push, open])
+
+  if (!open || (push !== 'ask' && push !== 'install')) return null
+  return (
+    <div className="banner" role="status" data-push-prompt>
+      <span>{t(push === 'ask' ? 'push.askIntro' : 'push.install')}</span>
+      {push === 'ask' ? (
+        <button
+          type="button"
+          className="btn btn-secondary btn-small"
+          onClick={() => {
+            setOpen(false)
+            void engine.push.enable()
+          }}
+        >
+          {t('push.allow')}
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="btn btn-ghost btn-small"
+        onClick={() => {
+          markAsked()
+          setOpen(false)
+        }}
+      >
+        {t(push === 'ask' ? 'push.notNow' : 'common.dismiss')}
+      </button>
+    </div>
+  )
+}
+
 function callHref(spaceId: string, channelId: string): string {
   const space = store.get().spaces[spaceId]
   if (!space) return '#/'
@@ -320,7 +371,7 @@ function callHref(spaceId: string, channelId: string): string {
 }
 
 export function Workspace() {
-  useLang()
+  const lang = useLang()
   const engine = useEngine()
   const route = useApp((s) => s.route)
   const spaces = useApp((s) => s.spaces)
@@ -352,6 +403,8 @@ export function Workspace() {
       navigate({ name: 'guild', spaceId: guild.spaceId, channelId: channel.id })
     }
   }, [route, guild, channel])
+
+  useEffect(() => void savePushTexts().catch(() => undefined), [lang])
 
   let content: React.ReactNode
   if (route.name === 'settings') content = <SettingsPage onMenu={() => setDrawer(true)} />
@@ -423,6 +476,7 @@ export function Workspace() {
             </button>
           </div>
         ) : null}
+        {route.name !== 'invite' ? <PushPrompt /> : null}
         {!online ? (
           <div className="banner banner-error" role="status">
             {t('connection.offline')}

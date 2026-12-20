@@ -18,12 +18,13 @@ import {
   utf8,
 } from '@exedra/protocol'
 import type { ServerEvent } from '../src/index.ts'
-import { fakeAuthenticationResponse, fakeRegistrationResponse } from './fakes.ts'
+import { fakeAuthenticationResponse, fakeRegistrationResponse, pushesTo } from './fakes.ts'
 
-export { createFakeMedia, createFakeVerifier } from './fakes.ts'
+export { createFakeMedia, PUSH_TIMES, createFakePush, createFakeVerifier } from './fakes.ts'
 
 export interface TestSocket {
   next(predicate: (e: ServerEvent) => boolean, timeoutMs?: number): Promise<ServerEvent>
+  send(data: unknown): void
   close(): void
 }
 
@@ -334,6 +335,7 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
         'accountId',
         'deviceId',
         'devices',
+        'pushKey',
         'recoveryKey',
         'wrappedKey',
       ])
@@ -891,6 +893,132 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       const stranger = await new Client(h).register()
       await expect(stranger.socket(`/s/${alice.spaceId}/ws?token=${bob.token}`)).rejects.toThrow()
       await expect(stranger.socket(`/s/${alice.spaceId}/ws`)).rejects.toThrow()
+    })
+
+    it('pushes to devices whose app is closed, without content or author', async () => {
+      const h = await setup()
+      const { members, channelId, spaceId } = await guildWith(h, 2)
+      const [alice, bob] = members as [Member, Member]
+      await commitPending(alice)
+      const subscription = (name = randomId()) => ({
+        endpoint: `https://updates.push.services.mozilla.com/${name}`,
+        p256dh: toBase64Url(new Uint8Array(65).fill(4)),
+        auth: toBase64Url(new Uint8Array(16)),
+      })
+      const settled = () => new Promise((r) => setTimeout(r, 100))
+
+      const account = await bob.client.api<AccountResponse>('GET', '/account')
+      expect(fromBase64Url(account.pushKey)).toHaveLength(65)
+      for (const endpoint of [
+        'https://example.org/push',
+        'http://fcm.googleapis.com/x',
+        'https://fcm.googleapis.com:8443/x',
+        'https://fcm.googleapis.com.example.org/x',
+        'https://127.0.0.1/x',
+      ]) {
+        await expectFailure(bob.api('PUT', '/push', { ...subscription(), endpoint }), 'bad_request')
+      }
+
+      const toBob = subscription()
+      const toAlice = subscription()
+      expect((await bob.snapshot()).push).toBe(false)
+      await bob.api('PUT', '/push', toBob)
+      await alice.api('PUT', '/push', toAlice)
+      expect((await bob.snapshot()).push).toBe(true)
+
+      await send(alice, channelId, 0, 'one')
+      await expect.poll(() => pushesTo(toBob.endpoint).length).toBe(1)
+      expect(pushesTo(toBob.endpoint)[0]).toEqual({
+        address: { ...toBob, origin: h.origin },
+        payload: { v: 2, type: 'message', kind: 'guild', spaceId, channelId },
+      })
+      // A burst of messages is one push, and authors hear nothing of their own messages.
+      await send(alice, channelId, 0, 'two')
+      await settled()
+      expect(pushesTo(toBob.endpoint)).toHaveLength(1)
+      expect(pushesTo(toAlice.endpoint)).toHaveLength(0)
+
+      // No push while Bob uses the app; once he leaves it, the next message counts again.
+      const socket = await bob.socket()
+      socket.send({ v: 2, type: 'active', active: true })
+      await settled()
+      await send(alice, channelId, 0, 'three')
+      await socket.next((e) => e.type === 'message')
+      await settled()
+      expect(pushesTo(toBob.endpoint)).toHaveLength(1)
+      socket.send({ v: 2, type: 'active', active: false })
+      await settled()
+      await send(alice, channelId, 0, 'four')
+      await expect.poll(() => pushesTo(toBob.endpoint).length).toBe(2)
+
+      // A muted channel and a muted server stay silent on every device of the member.
+      for (const muted of [channelId, '']) {
+        await bob.api('PUT', '/mute', { channelId: muted, muted: true })
+        expect((await bob.snapshot()).muted).toEqual([muted])
+        expect((await alice.snapshot()).muted).toEqual([])
+        socket.send({ v: 2, type: 'active', active: true })
+        socket.send({ v: 2, type: 'active', active: false })
+        await settled()
+        await send(alice, channelId, 0, 'muted')
+        await settled()
+        expect(pushesTo(toBob.endpoint)).toHaveLength(2)
+        await bob.api('PUT', '/mute', { channelId: muted, muted: false })
+      }
+      await expectFailure(
+        bob.api('PUT', '/mute', { channelId: randomId(), muted: true }),
+        'not_found',
+      )
+
+      // Someone wants to start a direct message.
+      await alice.api('POST', '/mailbox', { to: bob.memberId, data: opaque('for bob') })
+      await expect.poll(() => pushesTo(toBob.endpoint).length).toBe(3)
+      expect(pushesTo(toBob.endpoint)[2]!.payload).toEqual({ v: 2, type: 'request' })
+      socket.close()
+
+      // Push services may reject a new address for a few seconds. The push still arrives, once.
+      const fresh = subscription(`fresh-${randomId()}`)
+      await alice.api('PUT', '/push', fresh)
+      await send(bob, channelId, 0, 'early')
+      await expect.poll(() => pushesTo(fresh.endpoint).length, { timeout: 5000 }).toBe(3)
+      await new Promise((r) => setTimeout(r, 700))
+      expect(pushesTo(fresh.endpoint)).toHaveLength(3)
+      expect((await alice.snapshot()).push).toBe(true)
+
+      // An address that keeps failing is forgotten.
+      const gone = subscription(`gone-${randomId()}`)
+      await alice.api('PUT', '/push', gone)
+      const inbox = await alice.socket()
+      inbox.send({ v: 2, type: 'active', active: true })
+      inbox.send({ v: 2, type: 'active', active: false })
+      await settled()
+      await send(bob, channelId, 0, 'hello')
+      await expect
+        .poll(async () => (await alice.snapshot()).push, { timeout: 8000, interval: 200 })
+        .toBe(false)
+      expect(pushesTo(gone.endpoint).length).toBeGreaterThan(1)
+      inbox.close()
+      await bob.api('DELETE', '/push')
+      expect((await bob.snapshot()).push).toBe(false)
+    }, 20_000)
+
+    it('reaches every device of a large server in batches', async () => {
+      const h = await setup()
+      const { members, channelId } = await guildWith(h, 43)
+      const endpoints = await Promise.all(
+        members.slice(1).map(async (m) => {
+          const endpoint = `https://updates.push.services.mozilla.com/${randomId()}`
+          await m.api('PUT', '/push', {
+            endpoint,
+            p256dh: toBase64Url(new Uint8Array(65).fill(4)),
+            auth: toBase64Url(new Uint8Array(16)),
+          })
+          return endpoint
+        }),
+      )
+      await send(members[0]!, channelId, 0, 'to everyone')
+      await expect
+        .poll(() => endpoints.map((e) => pushesTo(e).length), { timeout: 5000 })
+        .toEqual(endpoints.map(() => 1))
     })
 
     it('runs calls through the media interface and counts usage', async () => {

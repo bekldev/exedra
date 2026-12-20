@@ -8,6 +8,7 @@ import {
   type Directory,
   type MediaProvider,
   type PasskeyVerifier,
+  type PushSender,
   type SocketAttachment,
   type ServerEvent,
   type SocketHub,
@@ -16,6 +17,7 @@ import {
   createActor,
   type RpcResult,
   createApi,
+  createWebPushSender,
   defaultConfig,
   invokeActor,
   unwrapRpc,
@@ -43,6 +45,9 @@ export interface ActorObject extends Rpc.DurableObjectBranded {
 export interface CloudflareAppOptions {
   verifier: PasskeyVerifier
   media?: (env: Env) => MediaProvider
+  push?: (env: Env) => PushSender
+  /** Replaces single defaults, e.g. shorter waiting times in tests. */
+  config?: Partial<CoreConfig>
 }
 
 const SOCKET_HEADER = 'X-Exedra-Socket'
@@ -122,6 +127,12 @@ class DoSockets implements SocketHub {
     })
     return n
   }
+
+  setActive(connId: string, active: boolean): void {
+    this.each((ws, a) => {
+      if (a.connId === connId) ws.serializeAttachment({ ...a, active })
+    })
+  }
 }
 
 function configFrom(env: Env): CoreConfig {
@@ -163,6 +174,8 @@ export function createCloudflareApp(options: CloudflareAppOptions) {
     options.media ??
     ((env: Env) => createRealtimeMedia(env.REALTIME_APP_ID, env.REALTIME_APP_TOKEN))
 
+  const pushFor = options.push ?? ((env: Env) => createWebPushSender(env.SESSION_SIGNING_KEY))
+
   function actorClass(kind: ActorKind) {
     return class extends DurableObject<Env> implements ActorObject {
       private actor: AnyActor
@@ -180,10 +193,14 @@ export function createCloudflareApp(options: CloudflareAppOptions) {
           sql: this.sql,
           sockets: new DoSockets(this.ctx),
           clock: { now: () => Date.now() },
-          scheduler: { setAlarm: (at) => void this.ctx.storage.setAlarm(at) },
+          scheduler: {
+            setAlarm: (at) => void this.ctx.storage.setAlarm(at),
+            background: (work) => this.ctx.waitUntil(work.catch(() => undefined)),
+          },
           directory: directoryFor(this.env),
           media: mediaFor(this.env),
-          config: configFrom(this.env),
+          push: pushFor(this.env),
+          config: { ...configFrom(this.env), ...options.config },
         }
         return createActor(kind, actorEnv)
       }
@@ -238,7 +255,7 @@ export function createCloudflareApp(options: CloudflareAppOptions) {
         api: createApi({
           directory: directoryFor(env),
           verifier: options.verifier,
-          config: configFrom(env),
+          config: { ...configFrom(env), ...options.config },
           clock: { now: () => Date.now() },
         }),
       }

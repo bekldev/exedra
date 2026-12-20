@@ -1,6 +1,12 @@
 import { afterAll } from 'vitest'
 import { defaultConfig } from '@exedra/core'
-import { createFakeMedia, createFakeVerifier, defineCoreSuite } from '@exedra/core/testing'
+import {
+  PUSH_TIMES,
+  createFakeMedia,
+  createFakePush,
+  createFakeVerifier,
+  defineCoreSuite,
+} from '@exedra/core/testing'
 import { createNodeApp } from '../src/index.ts'
 import { httpHarness } from './harness.ts'
 
@@ -14,9 +20,13 @@ afterAll(() => {
 
 defineCoreSuite('the Node.js adapter', async () => {
   const app = createNodeApp({
-    config: defaultConfig('test-signing-key-0123456789abcdefghijklmnopqrstuvwxyz'),
+    config: {
+      ...defaultConfig('test-signing-key-0123456789abcdefghijklmnopqrstuvwxyz'),
+      ...PUSH_TIMES,
+    },
     verifier: createFakeVerifier(),
     media: createFakeMedia(),
+    push: createFakePush(),
     clientIpHeader: 'x-test-client-ip',
   })
   const { server, port } = await app.listen(0)

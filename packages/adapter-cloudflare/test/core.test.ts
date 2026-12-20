@@ -29,6 +29,7 @@ function wrap(ws: WebSocket): TestSocket {
         })
       })
     },
+    send: (data) => ws.send(JSON.stringify(data)),
     close: () => ws.close(),
   }
 }
