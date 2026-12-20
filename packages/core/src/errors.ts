@@ -12,6 +12,7 @@ const STATUS: Record<ErrorCode, number> = {
   limit_reached: 409,
   budget_exceeded: 503,
   media_unavailable: 503,
+  storage_full: 507,
   expired: 410,
   internal: 500,
 }

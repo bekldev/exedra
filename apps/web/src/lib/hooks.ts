@@ -56,13 +56,15 @@ export function errorKey(
   | 'error.generic'
   | 'error.rateLimited'
   | 'error.notReady'
-  | 'error.limitReached' {
+  | 'error.limitReached'
+  | 'error.storageFull' {
   if (err instanceof NotReadyError) return 'error.notReady'
   const code = (err as { code?: string } | null)?.code
   if (code === 'network') return 'error.network'
   if (code === 'forbidden') return 'error.forbidden'
   if (code === 'rate_limited') return 'error.rateLimited'
   if (code === 'limit_reached') return 'error.limitReached'
+  if (code === 'storage_full') return 'error.storageFull'
   if (code === 'sync_required' || code === 'stale_epoch') return 'error.notReady'
   return 'error.generic'
 }

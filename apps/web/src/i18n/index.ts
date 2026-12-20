@@ -67,6 +67,16 @@ export function formatNumber(n: number): string {
   return new Intl.NumberFormat(locale()).format(n)
 }
 
+export function formatBytes(bytes: number): string {
+  const units = ['byte', 'kilobyte', 'megabyte'] as const
+  const step = bytes < 1000 ? 0 : bytes < 1_000_000 ? 1 : 2
+  return new Intl.NumberFormat(locale(), {
+    style: 'unit',
+    unit: units[step]!,
+    maximumFractionDigits: step === 2 ? 1 : 0,
+  }).format(bytes / 1000 ** step)
+}
+
 export function formatTime(ts: number): string {
   return new Intl.DateTimeFormat(locale(), { hour: '2-digit', minute: '2-digit' }).format(ts)
 }

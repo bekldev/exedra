@@ -103,6 +103,9 @@ class NodeSocketHub implements SocketHub {
   }
 }
 
+/** Files are many and rarely used, so their databases do not stay open. */
+const FILE_IDLE_MS = 30_000
+
 interface Instance {
   actor: AnyActor
   sockets: NodeSocketHub
@@ -198,6 +201,18 @@ export function createNodeApp(options: NodeAppOptions) {
     return inst
   }
 
+  function closeWhenIdle(kind: ActorKind, id: string): void {
+    const key = `${kind}:${id}`
+    const inst = instances.get(key)
+    if (kind !== 'file' || !inst?.file) return
+    if (inst.timer) clearTimeout(inst.timer)
+    inst.timer = setTimeout(() => {
+      instances.delete(key)
+      inst.db.close()
+    }, FILE_IDLE_MS)
+    inst.timer.unref()
+  }
+
   function proxy<T>(kind: ActorKind, id: string): T {
     return new Proxy(
       {},
@@ -210,6 +225,7 @@ export function createNodeApp(options: NodeAppOptions) {
               method,
               structuredClone(args),
             )
+            closeWhenIdle(kind, id)
             return structuredClone(unwrapRpc(result))
           }
         },
@@ -221,6 +237,7 @@ export function createNodeApp(options: NodeAppOptions) {
     account: (id) => proxy('account', id),
     space: (id) => proxy('space', id),
     channel: (id) => proxy('channel', id),
+    file: (id) => proxy('file', id),
     usage: () => proxy('usage', 'global'),
     limiter: (key) => proxy('limiter', key),
   }

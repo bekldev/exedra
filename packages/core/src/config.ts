@@ -18,6 +18,12 @@ export interface CoreConfig {
   monthlyMediaBudgetBytes: number
   callLimits: CallLimits
   callHeartbeatMs: number
+  /** Room for encrypted files on the whole server. Uploads stop when it is used up. */
+  fileStorageBytes: number
+  /** Stored files one member may add to a channel within a day. */
+  filesPerMemberDayBytes: number
+  /** Uploads that no message refers to are deleted after this time. */
+  uploadTtlMs: number
   /** Push services this server may call. A leading dot also allows any subdomain. */
   pushHosts: string[]
   /** One device gets at most one push per channel in this time while the app stays closed. */
@@ -57,6 +63,9 @@ export function defaultConfig(sessionSigningKey: string): CoreConfig {
     monthlyMediaBudgetBytes: 800 * 1_000_000_000,
     callLimits: DEFAULT_CALL_LIMITS,
     callHeartbeatMs: 30_000,
+    fileStorageBytes: 1_000_000_000,
+    filesPerMemberDayBytes: 500_000_000,
+    uploadTtlMs: 86_400_000,
     pushHosts: [
       'fcm.googleapis.com',
       // Used by Chromium builds outside the stable Chrome channel.

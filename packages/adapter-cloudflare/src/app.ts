@@ -29,6 +29,7 @@ export interface Env {
   ACCOUNT: DurableObjectNamespace<ActorObject>
   SPACE: DurableObjectNamespace<ActorObject>
   CHANNEL_STORE: DurableObjectNamespace<ActorObject>
+  FILE: DurableObjectNamespace<ActorObject>
   USAGE: DurableObjectNamespace<ActorObject>
   LIMITER: DurableObjectNamespace<ActorObject>
   ASSETS?: Fetcher
@@ -36,6 +37,7 @@ export interface Env {
   REALTIME_APP_ID?: string
   REALTIME_APP_TOKEN?: string
   MEDIA_BUDGET_GB?: string
+  FILE_STORAGE_GB?: string
 }
 
 export interface ActorObject extends Rpc.DurableObjectBranded {
@@ -141,6 +143,8 @@ function configFrom(env: Env): CoreConfig {
   if (Number.isFinite(budget) && budget > 0 && budget <= 1000) {
     config.monthlyMediaBudgetBytes = budget * 1_000_000_000
   }
+  const storage = Number(env.FILE_STORAGE_GB || 'NaN')
+  if (Number.isFinite(storage) && storage >= 0) config.fileStorageBytes = storage * 1_000_000_000
   return config
 }
 
@@ -163,6 +167,7 @@ function directoryFor(env: Env): Directory {
     account: (id) => get(env.ACCOUNT, id),
     space: (id) => get(env.SPACE, id),
     channel: (id) => get(env.CHANNEL_STORE, id),
+    file: (id) => get(env.FILE, id),
     usage: () => get(env.USAGE, 'global'),
     limiter: (key) => get(env.LIMITER, key),
   }
@@ -288,6 +293,7 @@ export function createCloudflareApp(options: CloudflareAppOptions) {
     AccountDO: actorClass('account'),
     SpaceDO: actorClass('space'),
     ChannelStoreDO: actorClass('channel'),
+    FileDO: actorClass('file'),
     UsageDO: actorClass('usage'),
     LimiterDO: actorClass('limiter'),
   }

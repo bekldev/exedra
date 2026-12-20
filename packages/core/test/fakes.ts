@@ -80,7 +80,11 @@ export function pushesTo(endpoint: string) {
 
 /** Records pushes instead of sending them. Endpoints that contain `gone` count as expired. */
 /** Shorter waiting times, so that tests see a new push address both settle and expire. */
-export const PUSH_TIMES = { pushSettleMs: 2000, pushRetryMs: 300 }
+export const TEST_CONFIG = {
+  pushSettleMs: 2000,
+  pushRetryMs: 300,
+  fileStorageBytes: 600_000_000,
+}
 
 /** Addresses with 'gone' never work, those with 'fresh' only from the third attempt on. */
 export function createFakePush(): PushSender {

@@ -8,6 +8,7 @@
       { "name": "ACCOUNT", "class_name": "AccountDO" },
       { "name": "SPACE", "class_name": "SpaceDO" },
       { "name": "CHANNEL_STORE", "class_name": "ChannelStoreDO" },
+      { "name": "FILE", "class_name": "FileDO" },
       { "name": "USAGE", "class_name": "UsageDO" },
       { "name": "LIMITER", "class_name": "LimiterDO" },
     ],
@@ -15,7 +16,14 @@
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["AccountDO", "SpaceDO", "ChannelStoreDO", "UsageDO", "LimiterDO"],
+      "new_sqlite_classes": [
+        "AccountDO",
+        "SpaceDO",
+        "ChannelStoreDO",
+        "FileDO",
+        "UsageDO",
+        "LimiterDO",
+      ],
     },
   ],
   "vars": { "SESSION_SIGNING_KEY": "test-signing-key-0123456789abcdefghijklmnopqrstuvwxyz" },

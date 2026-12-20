@@ -1,4 +1,5 @@
 import {
+  type FileRef,
   type AccountEvent,
   type AccountResponse,
   DEFAULT_CIPHERSUITE,
@@ -40,6 +41,7 @@ import {
 import { watchActivity } from './activity.ts'
 import { api, isApiError, spaceRequest } from './api.ts'
 import type { SecureStore } from './db.ts'
+import { FileCache, type PreparedFile, prepareFile } from './attachments.ts'
 import { deviceLabel } from './device.ts'
 import { Keyring } from './keyring.ts'
 import { NotReadyError, SpaceClient, type SpaceHost, prepareMembership } from './space.ts'
@@ -89,6 +91,7 @@ export class Engine implements SpaceHost {
   private readonly deviceSecret: Uint8Array
   private readonly hooks: EngineHooks
   private renewal: Promise<void> | null = null
+  private readonly files = new FileCache()
   private renewTimer: ReturnType<typeof setTimeout> | null = null
   private readonly clients = new Map<string, SpaceClient>()
   private readonly epochListeners = new Set<(spaceId: string) => void>()
@@ -663,8 +666,36 @@ export class Engine implements SpaceHost {
     return client
   }
 
-  sendText(spaceId: string, channelId: string, body: string): Promise<void> {
-    return this.require(spaceId).send(channelId, body)
+  /** Sends a message. Files are read, encrypted and stored first. */
+  async sendMessage(
+    spaceId: string,
+    channelId: string,
+    body: string,
+    files: File[] = [],
+    onProgress: (share: number) => void = () => undefined,
+    signal: AbortSignal = new AbortController().signal,
+  ): Promise<void> {
+    const client = this.require(spaceId)
+    if (files.length === 0) return client.send(channelId, body)
+    const prepared: PreparedFile[] = []
+    for (const file of files) prepared.push(await prepareFile(file))
+    const uploaded = await client.upload(channelId, prepared, onProgress, signal)
+    try {
+      await client.send(channelId, body, uploaded)
+    } catch (err) {
+      void client.discard(channelId, uploaded)
+      throw err
+    }
+    uploaded.forEach((file, i) => {
+      const { content, preview } = prepared[i]!
+      this.files.add(file.id, content)
+      if (file.preview && preview) this.files.add(file.preview.id, preview.content)
+    })
+  }
+
+  /** Downloads and decrypts a file, or takes it from memory. */
+  openFile(spaceId: string, channelId: string, ref: FileRef): Promise<Uint8Array> {
+    return this.files.get(ref.id, ref.size, () => this.require(spaceId).download(channelId, ref))
   }
 
   editText(spaceId: string, channelId: string, message: ChatMessage, body: string): Promise<void> {

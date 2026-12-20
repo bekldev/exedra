@@ -9,10 +9,12 @@ interface Props {
   children: ReactNode
   actions?: ReactNode
   aside?: ReactNode
+  /** Uses most of the window, for pictures. */
+  wide?: boolean
 }
 
 /** Modal dialog with focus trap, Escape to close and focus restore. */
-export function Dialog({ title, subtitle, onClose, children, actions, aside }: Props) {
+export function Dialog({ title, subtitle, onClose, children, actions, aside, wide }: Props) {
   const ref = useRef<HTMLDivElement>(null)
   const titleId = useId()
 
@@ -62,7 +64,13 @@ export function Dialog({ title, subtitle, onClose, children, actions, aside }: P
         if (e.target === e.currentTarget) onClose()
       }}
     >
-      <div className="dialog" role="dialog" aria-modal="true" aria-labelledby={titleId} ref={ref}>
+      <div
+        className={`dialog${wide ? ' wide' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        ref={ref}
+      >
         <div className="dialog-head">
           <div className="row">
             {aside}

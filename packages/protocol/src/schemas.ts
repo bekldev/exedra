@@ -38,7 +38,26 @@ export const LIMITS = {
   callParticipants: 8,
   sdpBytes: 64 * 1024,
   pushEndpointBytes: 1024,
+  /** Largest file a person can attach, before encryption. */
+  fileBytes: 25_000_000,
+  /** Largest encrypted file, with padding. */
+  sealedFileBytes: 26 * 1024 * 1024,
+  filesPerMessage: 10,
+  /** Every attached image may bring a smaller preview as a file of its own. */
+  fileRefsPerMessage: 20,
+  pendingFilesPerMember: 40,
 } as const
+
+/** Encrypted files travel and are stored in chunks of this size; only the last may be shorter. */
+export const FILE_CHUNK_BYTES = 1024 * 1024
+
+export function fileChunkCount(sealedSize: number): number {
+  return Math.ceil(sealedSize / FILE_CHUNK_BYTES)
+}
+
+export function fileChunkLength(sealedSize: number, n: number): number {
+  return Math.max(0, Math.min(FILE_CHUNK_BYTES, sealedSize - n * FILE_CHUNK_BYTES))
+}
 
 /** Seconds an invite stays valid; only these values are accepted. */
 export const INVITE_TTLS = [3600, 86400, 604800] as const
@@ -285,10 +304,18 @@ export const SendMessageRequest = z.object({
   keyIndex: KeyIndex,
   msgId: Id,
   data: Bytes(LIMITS.messageBytes).min(1),
+  /** Uploaded files that belong to the message and are deleted with it. */
+  files: z.array(Id).max(LIMITS.fileRefsPerMessage).optional(),
 })
 export const EditMessageRequest = z.object({
   keyIndex: KeyIndex,
   data: Bytes(LIMITS.messageBytes).min(1),
+})
+
+/** Announces an upload. `size` is the size after padding and encryption. */
+export const StartUploadRequest = z.object({
+  id: Id,
+  size: z.number().int().min(1).max(LIMITS.sealedFileBytes),
 })
 
 // ---------- Calls ----------
