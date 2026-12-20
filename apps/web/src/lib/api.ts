@@ -15,6 +15,8 @@ export class ApiError extends Error {
 interface RequestOptions {
   /** Member token for space routes. Space requests never carry the account cookie. */
   token?: string
+  /** The answer is a file chunk instead of JSON. */
+  binary?: boolean
 }
 
 /** Several devices of one person share a limit and may all react to the same event. */
@@ -27,7 +29,10 @@ async function request<T>(
   options: RequestOptions = {},
 ): Promise<T> {
   const headers: Record<string, string> = {}
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const bytes = body instanceof Uint8Array
+  if (body !== undefined) {
+    headers['Content-Type'] = bytes ? 'application/octet-stream' : 'application/json'
+  }
   if (options.token) headers.Authorization = `Bearer ${options.token}`
   let res: Response
   for (let attempt = 0; ; attempt++) {
@@ -36,7 +41,11 @@ async function request<T>(
         method,
         credentials: options.token === undefined ? 'same-origin' : 'omit',
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: bytes
+          ? (body as Uint8Array<ArrayBuffer>)
+          : body === undefined
+            ? undefined
+            : JSON.stringify(body),
       })
     } catch {
       throw new ApiError(0, 'network')
@@ -44,6 +53,13 @@ async function request<T>(
     // The server refuses before it does anything, so trying again is safe for every request.
     if (res.status !== 429 || attempt >= RATE_LIMIT_RETRIES) break
     await new Promise((r) => setTimeout(r, 2 ** attempt * 500 * (1 + Math.random())))
+  }
+  if (options.binary && res.ok) {
+    try {
+      return new Uint8Array(await res.arrayBuffer()) as T
+    } catch {
+      throw new ApiError(0, 'network')
+    }
   }
   const text = await res.text()
   let data: unknown
@@ -87,8 +103,9 @@ export function memberRequest<T>(
   spaceId: string,
   path: string,
   body?: unknown,
+  binary = false,
 ) {
-  return request<T>(method, `${API_PREFIX}/s/${spaceId}${path}`, body, { token })
+  return request<T>(method, `${API_PREFIX}/s/${spaceId}${path}`, body, { token, binary })
 }
 
 export function isApiError(err: unknown, code?: string): err is ApiError {

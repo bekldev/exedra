@@ -1,5 +1,5 @@
 import {
-  PUSH_TIMES,
+  TEST_CONFIG,
   createFakeMedia,
   createFakePush,
   createFakeVerifier,
@@ -11,12 +11,13 @@ const app = createCloudflareApp({
   verifier: createFakeVerifier(),
   media: () => createFakeMedia(),
   push: () => createFakePush(),
-  config: PUSH_TIMES,
+  config: TEST_CONFIG,
 })
 
 export const AccountDO = app.AccountDO
 export const SpaceDO = app.SpaceDO
 export const ChannelStoreDO = app.ChannelStoreDO
+export const FileDO = app.FileDO
 export const UsageDO = app.UsageDO
 export const LimiterDO = app.LimiterDO
 export default app.worker

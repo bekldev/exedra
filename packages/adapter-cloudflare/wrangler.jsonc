@@ -18,6 +18,7 @@
       { "name": "ACCOUNT", "class_name": "AccountDO" },
       { "name": "SPACE", "class_name": "SpaceDO" },
       { "name": "CHANNEL_STORE", "class_name": "ChannelStoreDO" },
+      { "name": "FILE", "class_name": "FileDO" },
       { "name": "USAGE", "class_name": "UsageDO" },
       { "name": "LIMITER", "class_name": "LimiterDO" },
     ],
@@ -36,19 +37,24 @@
       "deleted_classes": ["UserDO", "GuildDO", "ChannelDO"],
       "new_sqlite_classes": ["AccountDO", "SpaceDO", "ChannelStoreDO"],
     },
+    // Encrypted attachments, one object per file.
+    { "tag": "v3", "new_sqlite_classes": ["FileDO"] },
   ],
   // The free Realtime allowance (1,000 GB per month) is shared by every environment on the
   // account, so the estimated budgets below add up to 800 GB and leave room for estimate errors.
-  "vars": { "MEDIA_BUDGET_GB": "50" },
+  // The free plan also stores 5 GB in total for every environment on the account. The limits for
+  // files (in GB) leave the rest to messages.
+  "vars": { "MEDIA_BUDGET_GB": "50", "FILE_STORAGE_GB": "1" },
   "env": {
     "staging": {
       "name": "exedra-staging",
-      "vars": { "MEDIA_BUDGET_GB": "100" },
+      "vars": { "MEDIA_BUDGET_GB": "100", "FILE_STORAGE_GB": "1" },
       "durable_objects": {
         "bindings": [
           { "name": "ACCOUNT", "class_name": "AccountDO" },
           { "name": "SPACE", "class_name": "SpaceDO" },
           { "name": "CHANNEL_STORE", "class_name": "ChannelStoreDO" },
+          { "name": "FILE", "class_name": "FileDO" },
           { "name": "USAGE", "class_name": "UsageDO" },
           { "name": "LIMITER", "class_name": "LimiterDO" },
         ],
@@ -56,12 +62,13 @@
     },
     "production": {
       "name": "exedra-production",
-      "vars": { "MEDIA_BUDGET_GB": "650" },
+      "vars": { "MEDIA_BUDGET_GB": "650", "FILE_STORAGE_GB": "3" },
       "durable_objects": {
         "bindings": [
           { "name": "ACCOUNT", "class_name": "AccountDO" },
           { "name": "SPACE", "class_name": "SpaceDO" },
           { "name": "CHANNEL_STORE", "class_name": "ChannelStoreDO" },
+          { "name": "FILE", "class_name": "FileDO" },
           { "name": "USAGE", "class_name": "UsageDO" },
           { "name": "LIMITER", "class_name": "LimiterDO" },
         ],

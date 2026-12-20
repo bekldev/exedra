@@ -1,6 +1,6 @@
 import { SELF } from 'cloudflare:test'
 import type { ServerEvent } from '@exedra/core'
-import { type TestSocket, defineCoreSuite } from '@exedra/core/testing'
+import { type TestSocket, defineCoreSuite, encodeBody } from '@exedra/core/testing'
 
 const origin = 'https://exedra.test'
 
@@ -40,11 +40,12 @@ defineCoreSuite('the Cloudflare adapter', async () => ({
     const headers = new Headers({ Origin: init.origin ?? origin, 'CF-Connecting-IP': init.ip })
     if (init.cookie) headers.set('Cookie', init.cookie)
     for (const [k, v] of Object.entries(init.headers ?? {})) headers.set(k, v)
-    if (init.body !== undefined) headers.set('Content-Type', 'application/json')
+    if (init.body !== undefined && !(init.body instanceof Uint8Array))
+      headers.set('Content-Type', 'application/json')
     return SELF.fetch(origin + path, {
       method: init.method ?? 'GET',
       headers,
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      body: encodeBody(init.body),
     })
   },
   async socket(path, cookie, ip) {

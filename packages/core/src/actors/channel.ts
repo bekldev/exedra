@@ -21,13 +21,23 @@ import { TokenBuckets, asBytes, asNumber, asString, migrate, one } from '../util
  * One actor per channel. It keeps the channel's messages for good, as ciphertexts that only
  * members with the space keys can open, and runs the channel's calls. The API checks with the
  * space actor that the caller is a member before it calls in here.
+ *
+ * Encrypted files live in actors of their own. This actor keeps track of them: who uploaded a
+ * file and which message it belongs to, so that it disappears together with the message.
  */
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY, msg_id TEXT NOT NULL UNIQUE, key_index INTEGER NOT NULL, member_id TEXT NOT NULL, mdid TEXT NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL, edited_at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS participants (mdid TEXT PRIMARY KEY, member_id TEXT NOT NULL, session_id TEXT NOT NULL, muted INTEGER NOT NULL, camera INTEGER NOT NULL, screen INTEGER NOT NULL, tracks TEXT NOT NULL, pulled TEXT NOT NULL, last_heartbeat INTEGER NOT NULL, last_accounted INTEGER NOT NULL)`,
+  // Without a seq, the file is an upload that no message refers to yet.
+  `CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, seq INTEGER, member_id TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE INDEX IF NOT EXISTS files_seq ON files (seq)`,
 ]
+
+const DAY = 86_400_000
+const FILES_PER_PURGE = 40
+const PURGE_RETRY_MS = 60_000
 
 const COLUMNS = `seq, msg_id, key_index, member_id, mdid, data, created_at, edited_at`
 
@@ -51,6 +61,7 @@ interface PulledTrackRow {
 
 export class ChannelActor {
   private readonly limits = new TokenBuckets(30, 3)
+  private purging: Promise<void> | null = null
 
   private readonly env: ActorEnv
 
@@ -91,7 +102,7 @@ export class ChannelActor {
 
   /** The caller's space must own this channel. */
   private access(caller: Caller): void {
-    if (this.spaceId() !== caller.spaceId) fail(ErrorCode.notFound)
+    if (this.spaceId() !== caller.spaceId || this.meta('destroyed')) fail(ErrorCode.notFound)
   }
 
   setup(input: { spaceId: string; channelId: string; kind: ChannelKind }): void {
@@ -116,7 +127,17 @@ export class ChannelActor {
       this.env.sql.exec(`DELETE FROM participants`)
       await this.emitCall().catch(() => undefined)
     }
-    await this.env.sql.deleteAll()
+    if (this.env.sql.exec(`SELECT 1 FROM files LIMIT 1`).length === 0) {
+      await this.env.sql.deleteAll()
+      return
+    }
+    // The list of files stays until each of them is gone.
+    this.env.sql.transaction(() => {
+      this.env.sql.exec(`DELETE FROM messages`)
+      this.env.sql.exec(`UPDATE files SET deleted = 1`)
+      this.setMeta('destroyed', 1)
+    })
+    this.purgeSoon()
   }
 
   // ---------- Messages ----------
@@ -144,11 +165,20 @@ export class ChannelActor {
   }
 
   async send(
-    input: Caller & { keyIndex: number; msgId: string; data: string },
+    input: Caller & {
+      keyIndex: number
+      msgId: string
+      data: string
+      files?: string[] | undefined
+    },
   ): Promise<StoredMessage> {
     this.access(input)
     if (this.kind() !== 'text') fail(ErrorCode.badRequest)
     if (!this.limits.take(input.memberId, this.env.clock.now())) fail(ErrorCode.rateLimited)
+    const files = [...new Set(input.files ?? [])]
+    for (const id of files) this.upload(input, id)
+    const complete = await Promise.all(files.map((id) => this.env.directory.file(id).complete()))
+    if (complete.includes(false)) fail(ErrorCode.badRequest)
     const seq = this.env.sql.transaction(() => {
       if (one(this.env.sql.exec(`SELECT 1 FROM messages WHERE msg_id = ?`, input.msgId))) {
         fail(ErrorCode.conflict)
@@ -164,6 +194,10 @@ export class ChannelActor {
         fromBase64Url(input.data),
         this.env.clock.now(),
       )
+      for (const id of files) {
+        this.upload(input, id)
+        this.env.sql.exec(`UPDATE files SET seq = ? WHERE id = ?`, next, id)
+      }
       this.setMeta('last_seq', next)
       return next
     })
@@ -229,8 +263,133 @@ export class ChannelActor {
     if (!row) return
     const own = asString(row.member_id) === input.memberId
     if (!own && input.role !== 'owner' && input.role !== 'admin') fail(ErrorCode.forbidden)
-    this.env.sql.exec(`DELETE FROM messages WHERE seq = ?`, input.seq)
+    this.env.sql.transaction(() => {
+      this.env.sql.exec(`DELETE FROM messages WHERE seq = ?`, input.seq)
+      this.env.sql.exec(`UPDATE files SET deleted = 1 WHERE seq = ?`, input.seq)
+    })
+    this.purgeSoon()
     await this.emit({ v: 2, type: 'message_deleted', channelId: this.channelId(), seq: input.seq })
+  }
+
+  // ---------- Files ----------
+
+  /** An upload of this member that no message refers to yet. */
+  private upload(caller: Caller, id: string): { size: number } {
+    const row = one(
+      this.env.sql.exec(
+        `SELECT size FROM files WHERE id = ? AND member_id = ? AND seq IS NULL AND deleted = 0`,
+        id,
+        caller.memberId,
+      ),
+    )
+    if (!row) fail(ErrorCode.notFound)
+    return { size: asNumber(row.size) }
+  }
+
+  async startUpload(input: Caller & { id: string; size: number }): Promise<void> {
+    this.access(input)
+    if (this.kind() !== 'text') fail(ErrorCode.badRequest)
+    const now = this.env.clock.now()
+    this.purgeSoon()
+    const pending = one(
+      this.env.sql.exec(
+        `SELECT COUNT(*) AS n FROM files WHERE member_id = ? AND seq IS NULL AND deleted = 0`,
+        input.memberId,
+      ),
+    )
+    const today = one(
+      this.env.sql.exec(
+        `SELECT SUM(size) AS n FROM files WHERE member_id = ? AND created_at > ?`,
+        input.memberId,
+        now - DAY,
+      ),
+    )
+    if (
+      asNumber(pending?.n) >= LIMITS.pendingFilesPerMember ||
+      asNumber(today?.n ?? 0) + input.size > this.env.config.filesPerMemberDayBytes
+    ) {
+      fail(ErrorCode.limitReached)
+    }
+    if (one(this.env.sql.exec(`SELECT 1 FROM files WHERE id = ?`, input.id))) {
+      fail(ErrorCode.conflict)
+    }
+    this.env.sql.exec(
+      `INSERT INTO files (id, member_id, size, created_at) VALUES (?, ?, ?, ?)`,
+      input.id,
+      input.memberId,
+      input.size,
+      now,
+    )
+    if (!(await this.env.directory.usage().reserveStorage({ bytes: input.size }))) {
+      this.env.sql.exec(`DELETE FROM files WHERE id = ?`, input.id)
+      fail(ErrorCode.storageFull)
+    }
+    await this.env.directory.file(input.id).setup({ size: input.size })
+    this.schedule()
+  }
+
+  authorizeUpload(input: Caller & { id: string }): void {
+    this.access(input)
+    this.upload(input, input.id)
+  }
+
+  cancelUpload(input: Caller & { id: string }): void {
+    this.access(input)
+    this.upload(input, input.id)
+    this.env.sql.exec(`UPDATE files SET deleted = 1 WHERE id = ?`, input.id)
+    this.purgeSoon()
+  }
+
+  /** Members can read the files of all messages, and an upload only its author. */
+  authorizeDownload(input: Caller & { id: string }): void {
+    this.access(input)
+    const found = one(
+      this.env.sql.exec(
+        `SELECT 1 FROM files WHERE id = ? AND deleted = 0 AND (seq IS NOT NULL OR member_id = ?)`,
+        input.id,
+        input.memberId,
+      ),
+    )
+    if (!found) fail(ErrorCode.notFound)
+  }
+
+  /** Deletes files without a message. The alarm tries again if this does not get through. */
+  private purgeSoon(): void {
+    this.env.sql.exec(
+      `UPDATE files SET deleted = 1 WHERE seq IS NULL AND created_at < ?`,
+      this.env.clock.now() - this.env.config.uploadTtlMs,
+    )
+    if (this.env.sql.exec(`SELECT 1 FROM files WHERE deleted = 1 LIMIT 1`).length === 0) return
+    this.schedule()
+    this.env.scheduler.background(this.purge())
+  }
+
+  private purge(): Promise<void> {
+    this.purging ??= this.purgeFiles().finally(() => {
+      this.purging = null
+    })
+    return this.purging
+  }
+
+  private async purgeFiles(): Promise<void> {
+    const rows = this.env.sql.exec(
+      `SELECT id, size FROM files WHERE deleted = 1 LIMIT ?`,
+      FILES_PER_PURGE,
+    )
+    const results = await Promise.allSettled(
+      rows.map((r) => this.env.directory.file(asString(r.id)).destroy()),
+    )
+    const gone = rows.filter((_, i) => results[i]!.status === 'fulfilled')
+    for (const r of gone) this.env.sql.exec(`DELETE FROM files WHERE id = ?`, asString(r.id))
+    const bytes = gone.reduce((sum, r) => sum + asNumber(r.size), 0)
+    if (bytes > 0) await this.env.directory.usage().releaseStorage({ bytes })
+    if (this.env.sql.exec(`SELECT 1 FROM files WHERE deleted = 1 LIMIT 1`).length > 0) {
+      this.env.scheduler.setAlarm(
+        this.env.clock.now() + (gone.length === rows.length ? 0 : PURGE_RETRY_MS),
+      )
+    } else if (this.meta('destroyed')) {
+      await this.env.sql.deleteAll()
+    }
   }
 
   // ---------- Calls ----------
@@ -297,7 +456,7 @@ export class ChannelActor {
       now,
       now,
     )
-    this.env.scheduler.setAlarm(now + this.env.config.callHeartbeatMs * 3)
+    this.schedule()
     await this.emitCall()
     return {
       sessionId,
@@ -485,11 +644,27 @@ export class ChannelActor {
 
   // ---------- Housekeeping ----------
 
+  /** Sets the actor's only alarm to whatever is due first. */
+  private schedule(): void {
+    const now = this.env.clock.now()
+    const heartbeat = one(this.env.sql.exec(`SELECT MIN(last_heartbeat) AS t FROM participants`))?.t
+    const upload = one(
+      this.env.sql.exec(`SELECT MIN(created_at) AS t FROM files WHERE seq IS NULL AND deleted = 0`),
+    )?.t
+    const due: number[] = []
+    if (typeof heartbeat === 'number') due.push(heartbeat + this.env.config.callHeartbeatMs * 3 + 1)
+    if (typeof upload === 'number') due.push(upload + this.env.config.uploadTtlMs + 1)
+    if (this.env.sql.exec(`SELECT 1 FROM files WHERE deleted = 1 LIMIT 1`).length > 0) {
+      due.push(now + PURGE_RETRY_MS)
+    }
+    if (due.length > 0) this.env.scheduler.setAlarm(Math.max(now, Math.min(...due)))
+  }
+
   async alarm(): Promise<void> {
     if (!this.meta('channel_id')) return
     if (this.dropStaleParticipants()) await this.emitCall()
-    const hasCall = this.env.sql.exec(`SELECT 1 FROM participants LIMIT 1`).length > 0
-    if (hasCall)
-      this.env.scheduler.setAlarm(this.env.clock.now() + this.env.config.callHeartbeatMs * 3)
+    this.schedule()
+    this.purgeSoon()
+    await this.purging
   }
 }

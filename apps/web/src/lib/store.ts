@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import type { CallParticipant, ChannelKind, Role, SpaceKind } from '@exedra/protocol'
+import type { Attachment, CallParticipant, ChannelKind, Role, SpaceKind } from '@exedra/protocol'
 import type { PushState } from './push.ts'
 
 export interface ChatMessage {
@@ -9,6 +9,7 @@ export interface ChatMessage {
   mdid: string
   ts: number
   body: string
+  files: Attachment[]
   rev: number
   edited: boolean
   /** The space key for this message has not reached this device yet. */

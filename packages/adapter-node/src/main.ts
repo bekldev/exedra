@@ -8,8 +8,14 @@ if (!key || key.length < 32) {
   process.exit(1)
 }
 
+const storage = Number(process.env.FILE_STORAGE_GB ?? '20')
+if (!Number.isFinite(storage) || storage < 0) {
+  console.error('FILE_STORAGE_GB must be a number of gigabytes.')
+  process.exit(1)
+}
+
 const app = createNodeApp({
-  config: defaultConfig(key),
+  config: { ...defaultConfig(key), fileStorageBytes: storage * 1_000_000_000 },
   verifier: createWebAuthnVerifier(),
   dataDir: resolve(process.env.DATA_DIR ?? './data'),
   staticDir: resolve(process.env.STATIC_DIR ?? '../../apps/web/dist'),

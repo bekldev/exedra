@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
+  FILE_CHUNK_BYTES,
+  LIMITS,
   type AccountResponse,
   type HandshakeItem,
   type KeyringItem,
@@ -20,7 +22,7 @@ import {
 import type { ServerEvent } from '../src/index.ts'
 import { fakeAuthenticationResponse, fakeRegistrationResponse, pushesTo } from './fakes.ts'
 
-export { createFakeMedia, PUSH_TIMES, createFakePush, createFakeVerifier } from './fakes.ts'
+export { createFakeMedia, TEST_CONFIG, createFakePush, createFakeVerifier } from './fakes.ts'
 
 export interface TestSocket {
   next(predicate: (e: ServerEvent) => boolean, timeoutMs?: number): Promise<ServerEvent>
@@ -43,6 +45,12 @@ export interface Harness {
     },
   ): Promise<Response>
   socket(path: string, cookie: string, ip: string): Promise<TestSocket>
+}
+
+/** Objects travel as JSON, bytes as they are. */
+export function encodeBody(body: unknown): string | Uint8Array<ArrayBuffer> | undefined {
+  if (body === undefined) return undefined
+  return body instanceof Uint8Array ? (body as Uint8Array<ArrayBuffer>) : JSON.stringify(body)
 }
 
 class ApiFailure extends Error {
@@ -820,6 +828,104 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       await alice.api('DELETE', `/c/${channelId}/messages/4`)
       const rest = await carol.api<MessagesPage>('GET', `/c/${channelId}/messages?after=0`)
       expect(rest.messages.map((m) => m.seq)).toEqual([1, 3, 5, 6, 7])
+    })
+
+    it('stores encrypted files in chunks and deletes them with their message', async () => {
+      const h = await setup()
+      const { members, channelId } = await guildWith(h, 3)
+      const [alice, bob, carol] = members as [Member, Member, Member]
+      await commitPending(alice)
+      const path = `/c/${channelId}/files`
+      const size = FILE_CHUNK_BYTES + 10
+      const chunks = [new Uint8Array(FILE_CHUNK_BYTES).fill(7), new Uint8Array(10).fill(9)]
+      const download = async (m: Member, id: string, n: number) =>
+        m.client.raw('GET', `/s/${m.spaceId}${path}/${id}/${n}`, undefined, {
+          Authorization: `Bearer ${m.token}`,
+        })
+      const attach = (m: Member, files: string[]) =>
+        m.api<StoredMessage>('POST', `/c/${channelId}/messages`, {
+          keyIndex: 0,
+          msgId: randomId(),
+          data: opaque('with files'),
+          files,
+        })
+
+      const file = randomId()
+      await alice.api('POST', path, { id: file, size })
+      await expectFailure(bob.api('POST', path, { id: file, size }), 'conflict')
+      await expectFailure(bob.api('PUT', `${path}/${file}/0`, chunks[0]), 'not_found')
+      await expectFailure(alice.api('PUT', `${path}/${file}/0`, chunks[1]), 'bad_request')
+      await expectFailure(alice.api('PUT', `${path}/${file}/2`, chunks[1]), 'bad_request')
+      await alice.api('PUT', `${path}/${file}/0`, chunks[0])
+      await expectFailure(attach(alice, [file]), 'bad_request')
+      await alice.api('PUT', `${path}/${file}/1`, chunks[1])
+      await alice.api('PUT', `${path}/${file}/1`, chunks[1])
+
+      // Until a message refers to the file, only its author can read or use it.
+      expect((await download(bob, file, 0)).status).toBe(404)
+      await expectFailure(attach(bob, [file]), 'not_found')
+      const message = await attach(alice, [file])
+      const res = await download(bob, file, 0)
+      expect(res.headers.get('Content-Type')).toBe('application/octet-stream')
+      expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff')
+      const first = new Uint8Array(await res.arrayBuffer())
+      expect(first.length).toBe(FILE_CHUNK_BYTES)
+      expect(first.every((b) => b === 7)).toBe(true)
+      expect(new Uint8Array(await (await download(bob, file, 1)).arrayBuffer())).toEqual(chunks[1])
+      expect((await download(bob, file, 2)).status).toBe(404)
+
+      // A sent file can no longer change, move to another message or be taken back on its own.
+      await expectFailure(alice.api('PUT', `${path}/${file}/1`, chunks[1]), 'not_found')
+      await expectFailure(attach(alice, [file]), 'not_found')
+      await expectFailure(alice.api('DELETE', `${path}/${file}`), 'not_found')
+
+      // It belongs to its channel only.
+      const other = randomId()
+      await alice.api('POST', '/channels', { id: other, kind: 'text', name: opaque('other') })
+      await expectFailure(bob.api('GET', `/c/${other}/files/${file}/0`), 'not_found')
+
+      await alice.api('DELETE', `/c/${channelId}/messages/${message.seq}`)
+      expect((await download(bob, file, 0)).status).toBe(404)
+      expect((await download(alice, file, 0)).status).toBe(404)
+
+      // One member cannot take all the room, and the server stops before it is full.
+      const large = LIMITS.sealedFileBytes
+      const reserved: string[] = []
+      for (let i = 0; i < 18; i++) {
+        const id = randomId()
+        await alice.api('POST', path, { id, size: large })
+        reserved.push(id)
+      }
+      await expectFailure(alice.api('POST', path, { id: randomId(), size: large }), 'limit_reached')
+      for (let i = 0; i < 4; i++) await carol.api('POST', path, { id: randomId(), size: large })
+      await expectFailure(carol.api('POST', path, { id: randomId(), size: large }), 'storage_full')
+      await alice.api('DELETE', `${path}/${reserved[0]}`)
+      await expect
+        .poll(() =>
+          carol.api('POST', path, { id: randomId(), size: large }).then(
+            () => 'ok',
+            (err: ApiFailure) => err.code,
+          ),
+        )
+        .toBe('ok')
+
+      // Deleting the channel deletes its files and frees their room.
+      await alice.api('DELETE', `/channels/${channelId}`)
+      await expectFailure(carol.api('POST', path, { id: randomId(), size: large }), 'not_found')
+      await expect
+        .poll(async () => {
+          for (let i = 0; i < 18; i++) {
+            const id = randomId()
+            try {
+              await bob.api('POST', `/c/${other}/files`, { id, size: large })
+            } catch (err) {
+              return (err as ApiFailure).code
+            }
+          }
+          return 'ok'
+        })
+        .toBe('ok')
+      await alice.api('DELETE', '')
     })
 
     it('lets another device of a member join with the member secret and send right away', async () => {

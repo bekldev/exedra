@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { Id, SpaceKind } from './schemas.ts'
+import { Id, LIMITS, SpaceKind } from './schemas.ts'
 
 export const MAX_TEXT_LENGTH = 4000
 
@@ -10,13 +10,40 @@ export const MAX_TEXT_LENGTH = 4000
 const B64 = z.string().regex(/^[A-Za-z0-9_-]*$/)
 const Key32 = B64.length(43)
 
-/** The content of a chat message. Edits replace the stored ciphertext and raise `rev`. */
-export const MessageContent = z.object({
-  v: z.literal(2),
-  t: z.literal('text'),
-  body: z.string().min(1).max(MAX_TEXT_LENGTH),
-  rev: z.number().int().min(0).max(10_000),
+/** Where an encrypted file is stored and what it takes to open and check it. */
+export const FileRef = z.object({
+  id: Id,
+  key: Key32,
+  /** SHA-256 of the content. The message signature covers it, so nobody can swap the file. */
+  hash: Key32,
+  /** Size of the content in bytes, without the padding the server sees. */
+  size: z.number().int().min(0).max(LIMITS.fileBytes),
 })
+export type FileRef = z.infer<typeof FileRef>
+
+const Pixels = z.number().int().min(1).max(100_000)
+
+export const Attachment = FileRef.extend({
+  name: z.string().min(1).max(255),
+  type: z.string().max(100),
+  /** Images: how much room they need, so the timeline does not jump while they load. */
+  width: Pixels.optional(),
+  height: Pixels.optional(),
+  /** A smaller version of a large image. */
+  preview: FileRef.extend({ type: z.string().max(100) }).optional(),
+})
+export type Attachment = z.infer<typeof Attachment>
+
+/** The content of a chat message. Edits replace the stored ciphertext and raise `rev`. */
+export const MessageContent = z
+  .object({
+    v: z.literal(2),
+    t: z.literal('text'),
+    body: z.string().max(MAX_TEXT_LENGTH),
+    rev: z.number().int().min(0).max(10_000),
+    files: z.array(Attachment).min(1).max(LIMITS.filesPerMessage).optional(),
+  })
+  .refine((c) => c.body.length > 0 || c.files !== undefined, 'a message needs text or a file')
 export type MessageContent = z.infer<typeof MessageContent>
 
 /** Sent inside the space's MLS group with every commit: all space keys and known member keys. */
@@ -131,6 +158,7 @@ export const ErrorCode = {
   limitReached: 'limit_reached',
   budgetExceeded: 'budget_exceeded',
   mediaUnavailable: 'media_unavailable',
+  storageFull: 'storage_full',
   expired: 'expired',
   internal: 'internal',
 } as const

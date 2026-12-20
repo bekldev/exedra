@@ -1,8 +1,10 @@
 import {
+  type Attachment,
   CIPHERSUITES,
   type CiphersuiteName,
   type DeviceRegistration,
   type DmInvite,
+  type FileRef,
   Handover as HandoverSchema,
   type HandshakeItem,
   type KeyringSpace,
@@ -22,6 +24,8 @@ import {
   type WelcomeItem,
   decodeJson,
   encodeJson,
+  fileChunkCount,
+  fileChunkLength,
   fromBase64Url,
   randomId,
   toBase64Url,
@@ -35,6 +39,7 @@ import {
   certifyDevice,
   checkJoinProof,
   commitMembershipChanges,
+  createFileRef,
   createInviteSecret,
   createKeyPackages,
   createMailboxKey,
@@ -57,6 +62,7 @@ import {
   joinFromWelcome,
   memberSafetyCode,
   openChannelName,
+  openFile,
   openInviteKey,
   openMailbox,
   openProfile,
@@ -64,10 +70,12 @@ import {
   processIncoming,
   randomKey,
   sealChannelName,
+  sealFileChunk,
   sealInviteKey,
   sealInvitePreview,
   sealProfile,
   sealSpaceName,
+  sealedFileSize,
   signMemberKeys,
   signWithDevice,
   verifyDeviceCert,
@@ -75,6 +83,7 @@ import {
 } from '@exedra/crypto'
 import { isApiError, memberRequest, spaceRequest } from './api.ts'
 import type { PushKeys } from './push.ts'
+import type { PreparedFile } from './attachments.ts'
 import type { SecureStore } from './db.ts'
 import type { Keyring } from './keyring.ts'
 import {
@@ -90,6 +99,7 @@ const KEY_PACKAGE_TARGET = 4
 const KEY_PACKAGE_BATCH = 6
 const PAGE_SIZE = 50
 const TOKEN_MARGIN_MS = 60_000
+const CHUNK_ATTEMPTS = 4
 
 /** What a space needs from the rest of the client. */
 export interface SpaceHost {
@@ -292,14 +302,14 @@ export class SpaceClient {
   }
 
   /** Space request with this device's member token, renewed once if it has expired. */
-  async call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async call<T>(method: string, path: string, body?: unknown, binary = false): Promise<T> {
     const token = await this.getToken()
     try {
-      return await memberRequest<T>(token, method, this.spaceId, path, body)
+      return await memberRequest<T>(token, method, this.spaceId, path, body, binary)
     } catch (err) {
       if (!isApiError(err, 'unauthorized')) throw err
       this.token = null
-      return memberRequest<T>(await this.getToken(), method, this.spaceId, path, body)
+      return memberRequest<T>(await this.getToken(), method, this.spaceId, path, body, binary)
     }
   }
 
@@ -853,6 +863,7 @@ export class SpaceClient {
       mdid: m.mdid,
       ts: m.ts,
       body: '',
+      files: [],
       rev: 0,
       edited: m.editedTs !== null,
     }
@@ -879,6 +890,7 @@ export class SpaceClient {
       return {
         ...base,
         body: opened.content.body,
+        files: opened.content.files ?? [],
         rev: opened.content.rev,
         unverified: !this.verifyAuthor(m, opened.verify),
       }
@@ -964,7 +976,8 @@ export class SpaceClient {
     }
   }
 
-  async send(channelId: string, body: string): Promise<void> {
+  async send(channelId: string, body: string, files: Attachment[] = []): Promise<void> {
+    const fileIds = files.flatMap((f) => (f.preview ? [f.id, f.preview.id] : [f.id]))
     for (let attempt = 0; attempt < 3; attempt++) {
       const keys = this.keys
       if (keys.length === 0) throw new NotReadyError()
@@ -973,7 +986,7 @@ export class SpaceClient {
       const data = await encryptMessage(
         keys,
         this.context(channelId, keyIndex, msgId),
-        { v: 2, t: 'text', body, rev: 0 },
+        { v: 2, t: 'text', body, rev: 0, ...(files.length > 0 ? { files } : {}) },
         this.signer,
       )
       try {
@@ -981,6 +994,7 @@ export class SpaceClient {
           keyIndex,
           msgId,
           data,
+          ...(fileIds.length > 0 ? { files: fileIds } : {}),
         })
         this.put(channelId, {
           seq: stored.seq,
@@ -989,6 +1003,7 @@ export class SpaceClient {
           mdid: this.mdid,
           ts: stored.ts,
           body,
+          files,
           rev: 0,
           edited: false,
         })
@@ -1012,7 +1027,13 @@ export class SpaceClient {
     const data = await encryptMessage(
       keys,
       this.context(channelId, keyIndex, message.msgId),
-      { v: 2, t: 'text', body, rev },
+      {
+        v: 2,
+        t: 'text',
+        body,
+        rev,
+        ...(message.files.length > 0 ? { files: message.files } : {}),
+      },
       this.signer,
     )
     await this.call('PUT', `/c/${channelId}/messages/${message.seq}`, { keyIndex, data })
@@ -1022,6 +1043,93 @@ export class SpaceClient {
   async deleteMessage(channelId: string, message: ChatMessage): Promise<void> {
     await this.call('DELETE', `/c/${channelId}/messages/${message.seq}`)
     this.drop(channelId, message.seq)
+  }
+
+  // ---------- Files ----------
+
+  /** Encrypts and stores files. They become visible to others with the message that names them. */
+  async upload(
+    channelId: string,
+    files: PreparedFile[],
+    onProgress: (share: number) => void,
+    signal: AbortSignal,
+  ): Promise<Attachment[]> {
+    const contents = files.flatMap((f) =>
+      f.preview ? [f.content, f.preview.content] : [f.content],
+    )
+    const total = contents.reduce((sum, c) => sum + sealedFileSize(c.length), 0)
+    let done = 0
+    const store = (content: Uint8Array) =>
+      this.uploadFile(channelId, content, signal, (bytes) => {
+        done += bytes
+        onProgress(done / total)
+      })
+    const uploaded: Attachment[] = []
+    try {
+      for (const { name, type, width, height, content, preview } of files) {
+        const attachment: Attachment = {
+          ...(await store(content)),
+          name,
+          type,
+          ...(width && height ? { width, height } : {}),
+        }
+        uploaded.push(attachment)
+        if (preview) {
+          attachment.preview = { ...(await store(preview.content)), type: preview.type }
+        }
+      }
+    } catch (err) {
+      void this.discard(channelId, uploaded)
+      throw err
+    }
+    return uploaded
+  }
+
+  private async uploadFile(
+    channelId: string,
+    content: Uint8Array,
+    signal: AbortSignal,
+    onChunk: (bytes: number) => void,
+  ): Promise<FileRef> {
+    const place = { spaceId: this.spaceId, channelId }
+    const ref = await createFileRef(randomId(), content)
+    const size = sealedFileSize(ref.size)
+    const path = `/c/${channelId}/files`
+    signal.throwIfAborted()
+    await this.call('POST', path, { id: ref.id, size })
+    try {
+      for (let n = 0; n < fileChunkCount(size); n++) {
+        const chunk = await sealFileChunk(place, ref, content, n)
+        for (let attempt = 1; ; attempt++) {
+          signal.throwIfAborted()
+          try {
+            await this.call('PUT', `${path}/${ref.id}/${n}`, chunk)
+            break
+          } catch (err) {
+            if (!isApiError(err, 'network') || attempt === CHUNK_ATTEMPTS) throw err
+            await new Promise((r) => setTimeout(r, attempt * 1000))
+          }
+        }
+        onChunk(fileChunkLength(size, n))
+      }
+      signal.throwIfAborted()
+    } catch (err) {
+      void this.discard(channelId, [ref])
+      throw err
+    }
+    return ref
+  }
+
+  /** Deletes uploads that will not be sent. The server drops forgotten ones after a day. */
+  async discard(channelId: string, files: (FileRef & { preview?: FileRef | undefined })[]) {
+    const ids = files.flatMap((f) => (f.preview ? [f.id, f.preview.id] : [f.id]))
+    await Promise.allSettled(ids.map((id) => this.call('DELETE', `/c/${channelId}/files/${id}`)))
+  }
+
+  download(channelId: string, ref: FileRef): Promise<Uint8Array> {
+    return openFile({ spaceId: this.spaceId, channelId }, ref, (n) =>
+      this.call<Uint8Array>('GET', `/c/${channelId}/files/${ref.id}/${n}`, undefined, true),
+    )
   }
 
   // ---------- Realtime ----------

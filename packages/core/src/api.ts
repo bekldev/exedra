@@ -12,6 +12,7 @@ import {
   DeviceLabelRequest,
   EditMessageRequest,
   ErrorCode,
+  FILE_CHUNK_BYTES,
   Id,
   InitGroupRequest,
   JoinDmRequest,
@@ -41,6 +42,7 @@ import {
   SetRoleRequest,
   SpaceAuthRequest,
   SpaceTicketRequest,
+  StartUploadRequest,
   UnlockKind,
   UnlockPutRequest,
   RenewKeyRequest,
@@ -51,6 +53,7 @@ import type { Directory } from './actor.ts'
 import type { CoreConfig } from './config.ts'
 import { ApiError, fail, toApiError } from './errors.ts'
 import {
+  API_SECURITY_HEADERS,
   SESSION_COOKIE,
   clearSessionCookie,
   errorResponse,
@@ -142,6 +145,11 @@ function seqParam(value: string | undefined): number {
   const n = Number(value)
   if (!Number.isSafeInteger(n) || n < 1) fail(ErrorCode.badRequest)
   return n
+}
+
+function chunkParam(value: string | undefined): number {
+  if (!value || !/^\d{1,4}$/.test(value)) fail(ErrorCode.badRequest)
+  return Number(value)
 }
 
 function optionalInt(url: URL, name: string): number | undefined {
@@ -783,6 +791,51 @@ export function createApi(deps: ApiDeps) {
   route('DELETE', '/s/:id/c/:id/messages/:seq', 'member', async (c) => {
     const ch = await channel(c)
     await ch.actor.deleteMessage({ ...ch.caller, seq: seqParam(c.params[2]), role: ch.role })
+    return json({ ok: true })
+  })
+
+  // ---------- Files ----------
+
+  route('POST', '/s/:id/c/:id/files', 'member', async (c) => {
+    const body = await c.body(StartUploadRequest)
+    const ch = await channel(c)
+    await ch.actor.startUpload({ ...ch.caller, ...body })
+    return json({ ok: true })
+  })
+
+  route('PUT', '/s/:id/c/:id/files/:id/:n', 'member', async (c) => {
+    const fileId = id(c.params[2])
+    const n = chunkParam(c.params[3])
+    if (Number(c.request.headers.get('Content-Length') ?? '0') > FILE_CHUNK_BYTES) {
+      fail(ErrorCode.badRequest)
+    }
+    const data = new Uint8Array(await c.request.arrayBuffer())
+    if (data.length > FILE_CHUNK_BYTES) fail(ErrorCode.badRequest)
+    const ch = await channel(c)
+    await ch.actor.authorizeUpload({ ...ch.caller, id: fileId })
+    await dir.file(fileId).put({ n, data })
+    return json({ ok: true })
+  })
+
+  route('GET', '/s/:id/c/:id/files/:id/:n', 'member', async (c) => {
+    const fileId = id(c.params[2])
+    const n = chunkParam(c.params[3])
+    const ch = await channel(c)
+    await ch.actor.authorizeDownload({ ...ch.caller, id: fileId })
+    const data = await dir.file(fileId).get({ n })
+    return new Response(data as Uint8Array<ArrayBuffer>, {
+      headers: {
+        ...API_SECURITY_HEADERS,
+        'Content-Type': 'application/octet-stream',
+        // A chunk never changes, and what the browser keeps is encrypted.
+        'Cache-Control': 'private, max-age=2592000, immutable',
+      },
+    })
+  })
+
+  route('DELETE', '/s/:id/c/:id/files/:id', 'member', async (c) => {
+    const ch = await channel(c)
+    await ch.actor.cancelUpload({ ...ch.caller, id: id(c.params[2]) })
     return json({ ok: true })
   })
 

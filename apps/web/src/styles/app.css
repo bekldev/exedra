@@ -738,6 +738,121 @@ select {
   color: var(--ex-on-surface-variant);
 }
 
+.composer .attach {
+  height: 40px;
+  width: 40px;
+}
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.chosen-files {
+  max-width: 72ch;
+  margin: 0 auto var(--ex-space-sm);
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ex-space-sm);
+}
+.chosen-files li,
+.file-card {
+  display: flex;
+  align-items: center;
+  gap: var(--ex-space-sm);
+  max-width: 100%;
+  padding: var(--ex-space-sm);
+  border: 1px solid var(--ex-outline-variant);
+  border-radius: var(--ex-radius-md);
+  background: var(--ex-surface-container-lowest);
+}
+.chosen-files li {
+  width: 220px;
+}
+.chosen-files canvas {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--ex-radius-sm);
+}
+.chosen-files svg,
+.file-card svg {
+  flex-shrink: 0;
+}
+.file-card {
+  width: 320px;
+}
+.file-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.file-name {
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--ex-space-sm);
+  margin-top: var(--ex-space-sm);
+}
+.picture {
+  max-width: 100%;
+  min-height: 48px;
+  overflow: hidden;
+  border-radius: var(--ex-radius-md);
+  background: var(--ex-surface-container);
+}
+.picture button {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+.picture button:focus-visible {
+  outline-offset: -2px;
+}
+.picture img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.picture-state {
+  width: 100%;
+  height: 100%;
+  padding: var(--ex-space-sm);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ex-space-xs);
+  font-size: 12px;
+  text-align: center;
+  color: var(--ex-on-surface-variant);
+}
+.drop-hint {
+  position: absolute;
+  inset: var(--ex-space-sm);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--ex-primary);
+  border-radius: var(--ex-radius-lg);
+  background: var(--ex-surface-container-low);
+  opacity: 0.92;
+  font-weight: 500;
+  pointer-events: none;
+}
+
 .panel {
   width: var(--ex-panel-width);
   flex-shrink: 0;
@@ -882,6 +997,23 @@ select {
   flex-direction: column;
   gap: var(--ex-space-lg);
 }
+.dialog.wide {
+  width: fit-content;
+  min-width: min(320px, 100%);
+  max-width: calc(100vw - 32px);
+}
+.dialog.wide h2 {
+  overflow-wrap: anywhere;
+}
+.viewer {
+  display: flex;
+  justify-content: center;
+}
+.viewer img {
+  max-width: 100%;
+  max-height: calc(100vh - 220px);
+  object-fit: contain;
+}
 .dialog-head {
   display: flex;
   align-items: flex-start;
@@ -965,6 +1097,7 @@ select {
 /* ---------- Calls ---------- */
 
 .call {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;

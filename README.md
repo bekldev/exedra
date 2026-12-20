@@ -5,6 +5,7 @@ Exedra is a chat platform similar to Discord in which the operator cannot read a
 ## Security model
 
 - **Content** (messages, server and channel names, display names, device labels, calls) is encrypted on the device. The server never holds a key that opens it.
+- **Files** are encrypted on the device with a key of their own, which travels inside the encrypted message together with the file's name and type. The server sees the size of a file, rounded up by padding, and which message it belongs to. Place, time and device data is removed from JPEG, PNG and WebP images before they are sent. Other files, such as videos and PDFs, are sent unchanged. Deleting a message deletes its files.
 - **History** stays on the server for good. Every device of an account and every new member of a server can read it. A server rotates to a new key when someone is removed, so removed members cannot read anything written after that.
 - **Accounts** are protected by a passkey. An account key, unwrapped with the passkey's PRF extension or handed over by a one-time link from another device, opens an encrypted keyring on the server with all memberships. For passkeys without PRF support, a recovery code can unlock the account key after signing in. The server stores only the sealed key, never the code.
 - **Removed devices**: when a device is removed, another device of the account creates a new account key and encrypts the whole keyring again, before it gives every server new secrets and keys. A copy of the old account key then no longer opens the keyring. The other devices, passkeys and the recovery code get the new key sealed for each of them (X-Wing), so nobody has to unlock anything again. A recovery code that was created on the removed device ends with it. What the removed device could read before, it may have kept. Pseudonyms and the keys that sign messages stay the same.
@@ -14,7 +15,7 @@ Exedra is a chat platform similar to Discord in which the operator cannot read a
 
 ## Deploying to Cloudflare (recommended)
 
-Everything fits into the free Cloudflare plan. No payment method is needed.
+Everything fits into the free Cloudflare plan. No payment method is needed. The free plan stores 5 GB in total, for messages and files of all environments together. `FILE_STORAGE_GB` in `wrangler.jsonc` limits the files of each environment, so that they cannot push out messages. A single file can have up to 25 MB.
 
 1. Create a free Cloudflare account and choose a `workers.dev` subdomain.
 2. Create an API token with the permissions **Account · Workers Scripts · Edit** and **Account · Account Settings · Read**.
@@ -48,6 +49,8 @@ cd packages/adapter-node
 SESSION_SIGNING_KEY="$(openssl rand -base64 48)" PUBLIC_ORIGIN=https://chat.example.org \
   DATA_DIR=./data STATIC_DIR=../../apps/web/dist PORT=8788 node src/main.ts
 ```
+
+Files may use up to 20 GB of disk space in total. Set `FILE_STORAGE_GB` to change that. A reverse proxy must let requests of at least 1 MB through.
 
 Calls are not available with the Node.js adapter yet.
 

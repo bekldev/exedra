@@ -1,7 +1,7 @@
 import { afterAll } from 'vitest'
 import { defaultConfig } from '@exedra/core'
 import {
-  PUSH_TIMES,
+  TEST_CONFIG,
   createFakeMedia,
   createFakePush,
   createFakeVerifier,
@@ -22,7 +22,7 @@ defineCoreSuite('the Node.js adapter', async () => {
   const app = createNodeApp({
     config: {
       ...defaultConfig('test-signing-key-0123456789abcdefghijklmnopqrstuvwxyz'),
-      ...PUSH_TIMES,
+      ...TEST_CONFIG,
     },
     verifier: createFakeVerifier(),
     media: createFakeMedia(),
