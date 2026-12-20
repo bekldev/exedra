@@ -58,3 +58,9 @@ pnpm dev
 ```
 
 The app is then served at `http://localhost:8787`.
+
+## License
+
+Copyright (C) 2026 The Exedra contributors
+
+Exedra is free software under the [GNU Affero General Public License, version 3](LICENSE) only (`AGPL-3.0-only`). Anyone who runs a modified version for others over a network must offer them its source code.
