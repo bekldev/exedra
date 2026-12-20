@@ -2,6 +2,7 @@
   "name": "@exedra/adapter-cloudflare",
   "version": "0.1.0",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

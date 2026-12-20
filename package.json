@@ -1,6 +1,7 @@
 {
   "name": "exedra",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "packageManager": "pnpm@12.21.0",
   "engines": {
