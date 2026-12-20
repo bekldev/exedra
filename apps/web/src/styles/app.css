@@ -769,10 +769,9 @@ select {
 .chosen-files li {
   width: 220px;
 }
-.chosen-files img {
+.chosen-files canvas {
   width: 40px;
   height: 40px;
-  object-fit: cover;
   border-radius: var(--ex-radius-sm);
 }
 .chosen-files svg,

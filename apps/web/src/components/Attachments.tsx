@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Download, FileText, X } from 'lucide-react'
 import type { Attachment, FileRef } from '@exedra/protocol'
 import { formatBytes, t } from '../i18n/index.ts'
@@ -204,19 +204,49 @@ export function Attachments({ files, ...place }: Place & { files: Attachment[] }
   )
 }
 
-function Thumbnail({ file }: { file: File }): ReactNode {
-  const [url, setUrl] = useState<string | null>(null)
-  const shown = isPicture(file)
+const THUMBNAIL_PIXELS = 80
+
+/** Draws a small copy, so that a message full of large photos stays light while it is written. */
+function Thumbnail({ file }: { file: File }) {
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const [drawn, setDrawn] = useState(false)
+
   useEffect(() => {
-    if (!shown) return
-    const current = URL.createObjectURL(file)
-    setUrl(current)
-    return () => URL.revokeObjectURL(current)
-  }, [file, shown])
-  return shown && url ? (
-    <img src={url} alt="" />
-  ) : (
-    <FileText size={20} strokeWidth={1.5} aria-hidden="true" />
+    if (!isPicture(file)) return
+    let stopped = false
+    createImageBitmap(file).then(
+      (image) => {
+        const ctx = canvas.current?.getContext('2d')
+        if (!stopped && ctx) {
+          const edge = Math.min(image.width, image.height)
+          const x = (image.width - edge) / 2
+          const y = (image.height - edge) / 2
+          ctx.clearRect(0, 0, THUMBNAIL_PIXELS, THUMBNAIL_PIXELS)
+          ctx.drawImage(image, x, y, edge, edge, 0, 0, THUMBNAIL_PIXELS, THUMBNAIL_PIXELS)
+          setDrawn(true)
+        }
+        image.close()
+      },
+      // Not an image after all; the symbol stays.
+      () => undefined,
+    )
+    return () => {
+      stopped = true
+      setDrawn(false)
+    }
+  }, [file])
+
+  return (
+    <>
+      <canvas
+        ref={canvas}
+        width={THUMBNAIL_PIXELS}
+        height={THUMBNAIL_PIXELS}
+        hidden={!drawn}
+        aria-hidden="true"
+      />
+      {drawn ? null : <FileText size={20} strokeWidth={1.5} aria-hidden="true" />}
+    </>
   )
 }
 

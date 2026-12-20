@@ -75,7 +75,10 @@ test('people share pictures and files that the server cannot read', async ({ bro
     { name: 'Strand.jpg', mimeType: 'image/jpeg', buffer: image },
     { name: 'Notizen.html', mimeType: 'text/html', buffer: notes },
   ])
-  await expect(alice.getByRole('list', { name: 'Angehängte Dateien' })).toContainText('Strand.jpg')
+  const chosen = alice.getByRole('list', { name: 'Angehängte Dateien' })
+  await expect(chosen).toContainText('Strand.jpg')
+  await expect(chosen.locator('canvas').first()).toBeVisible()
+  await expect(chosen.locator('canvas').last()).toBeHidden()
   await composer(alice).fill('Aus dem Urlaub')
   await send(alice).click()
   await expect(alice.getByRole('button', { name: 'Strand.jpg groß anzeigen' })).toBeVisible()
