@@ -1,4 +1,4 @@
-import type { AccountEvent, SpaceEvent } from '@exedra/protocol'
+import type { AccountEvent, PushPayload, SpaceEvent } from '@exedra/protocol'
 
 /** Values that can be bound to or read from SQL. Binary data is always a Uint8Array. */
 export type SqlValue = string | number | null | Uint8Array
@@ -21,6 +21,8 @@ export interface SocketAttachment {
   connId: string
   subject: string
   device: string
+  /** The person is using the app on this device right now, as the device reported. */
+  active?: boolean
 }
 
 export type ServerEvent = AccountEvent | SpaceEvent
@@ -30,6 +32,7 @@ export interface SocketHub {
   send(event: ServerEvent, filter?: (a: SocketAttachment) => boolean): void
   close(filter: (a: SocketAttachment) => boolean, code: number, reason: string): void
   count(filter?: (a: SocketAttachment) => boolean): number
+  setActive(connId: string, active: boolean): void
 }
 
 export interface Clock {
@@ -39,6 +42,27 @@ export interface Clock {
 /** One pending wake-up per actor, like a Durable Object alarm. */
 export interface Scheduler {
   setAlarm(at: number): void
+  /** Lets work finish after the current request has been answered. */
+  background(work: Promise<void>): void
+}
+
+/** Where a device receives pushes: a Web Push subscription of its browser. */
+export interface PushAddress {
+  endpoint: string
+  p256dh: string
+  auth: string
+  /** This server's public origin, which push services want to know. */
+  origin: string
+}
+
+/** Wakes devices whose app is closed. Web Push implements it; other transports can follow. */
+export interface PushSender {
+  /** 'gone' means the push service does not know the address, usually for good. */
+  send(
+    address: PushAddress,
+    payload: PushPayload,
+    options: { ttlSeconds: number },
+  ): Promise<'sent' | 'gone' | 'failed'>
 }
 
 export interface RealtimeTrackRef {

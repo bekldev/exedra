@@ -24,8 +24,10 @@ import {
   LoginOptionsRequest,
   LoginVerifyRequest,
   MailboxPostRequest,
+  MuteRequest,
   ProfileRequest,
   PullTracksRequest,
+  PushSubscribeRequest,
   PushTracksRequest,
   RegisterDeviceRequest,
   RegisterOptionsRequest,
@@ -65,6 +67,7 @@ import {
   verifyToken,
 } from './tokens.ts'
 import { sha256 } from './util.ts'
+import { isPushEndpoint, pushContext, pushPublicKey, sealPushAddress } from './webpush.ts'
 
 export interface ApiDeps {
   directory: Directory
@@ -416,13 +419,12 @@ export function createApi(deps: ApiDeps) {
 
   // ---------- Account ----------
 
-  route('GET', '/account', 'session', async (c) =>
-    json(
-      await dir
-        .account(c.session.accountId)
-        .account({ deviceId: c.session.deviceId, credentialId: c.session.credentialId }),
-    ),
-  )
+  route('GET', '/account', 'session', async (c) => {
+    const account = await dir
+      .account(c.session.accountId)
+      .account({ deviceId: c.session.deviceId, credentialId: c.session.credentialId })
+    return json({ ...account, pushKey: await pushPublicKey(key) })
+  })
 
   route('DELETE', '/account', 'session', async (c) => {
     await dir.account(c.session.accountId).deleteAccount()
@@ -610,6 +612,26 @@ export function createApi(deps: ApiDeps) {
   route('PUT', '/s/:id/secret', 'member', async (c) => {
     const body = await c.body(RotateSecretRequest)
     await space(c).rotateSecret({ ...who(c), secretHash: body.secretHash })
+    return json({ ok: true })
+  })
+
+  route('PUT', '/s/:id/push', 'member', async (c) => {
+    const body = await c.body(PushSubscribeRequest)
+    if (!isPushEndpoint(body.endpoint, config.pushHosts)) fail(ErrorCode.badRequest)
+    const context = pushContext(c.member.spaceId, c.member.mdid)
+    const address = await sealPushAddress(key, context, { ...body, origin: c.origin })
+    await space(c).setPush({ ...who(c), address })
+    return json({ ok: true })
+  })
+
+  route('DELETE', '/s/:id/push', 'member', async (c) => {
+    await space(c).setPush({ ...who(c), address: null })
+    return json({ ok: true })
+  })
+
+  route('PUT', '/s/:id/mute', 'member', async (c) => {
+    const body = await c.body(MuteRequest)
+    await space(c).setMute({ ...who(c), ...body })
     return json({ ok: true })
   })
 

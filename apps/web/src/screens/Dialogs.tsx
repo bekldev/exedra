@@ -591,6 +591,19 @@ export function ServerDialog({ spaceId, onClose }: { spaceId: string; onClose: (
         subtitle={guild.name ?? undefined}
         onClose={onClose}
       >
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={guild.muted.includes('')}
+            onChange={(e) => {
+              setError(null)
+              engine
+                .setMuted(spaceId, '', e.target.checked)
+                .catch((err: unknown) => setError(errorKey(err)))
+            }}
+          />
+          <span>{t('push.muteServer')}</span>
+        </label>
         {canManage ? (
           <form className="stack" onSubmit={rename}>
             <div className="field">

@@ -2,6 +2,7 @@ import type { CoreConfig } from './config.ts'
 import type {
   Clock,
   MediaProvider,
+  PushSender,
   Scheduler,
   SocketAttachment,
   SocketHub,
@@ -37,6 +38,7 @@ export interface ActorEnv {
   scheduler: Scheduler
   directory: Directory
   media: MediaProvider
+  push: PushSender
   config: CoreConfig
 }
 

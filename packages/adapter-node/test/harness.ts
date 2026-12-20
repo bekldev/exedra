@@ -30,6 +30,7 @@ export function wrapNodeSocket(ws: WebSocket): Promise<TestSocket> {
             })
           })
         },
+        send: (data) => ws.send(JSON.stringify(data)),
         close: () => ws.close(),
       }),
     )

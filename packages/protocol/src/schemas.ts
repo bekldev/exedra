@@ -37,6 +37,7 @@ export const LIMITS = {
   devicesPerAccount: 10,
   callParticipants: 8,
   sdpBytes: 64 * 1024,
+  pushEndpointBytes: 1024,
 } as const
 
 /** Seconds an invite stays valid; only these values are accepted. */
@@ -289,3 +290,25 @@ export const CallStateRequest = z.object({
   camera: z.boolean(),
   screen: z.boolean(),
 })
+
+// ---------- Notifications ----------
+
+export const PushSubscribeRequest = z.object({
+  endpoint: z.url().max(LIMITS.pushEndpointBytes),
+  /** The browser's public key and secret for encrypted payloads. */
+  p256dh: Bytes(65).length(87),
+  auth: Bytes(16).length(22),
+})
+export const MuteRequest = z.object({
+  /** An empty string mutes the whole space. */
+  channelId: z.union([Id, z.literal('')]),
+  muted: z.boolean(),
+})
+
+/** What a device sends over a space socket. */
+export const SpaceClientEvent = z.object({
+  v: z.literal(2),
+  type: z.literal('active'),
+  active: z.boolean(),
+})
+export type SpaceClientEvent = z.infer<typeof SpaceClientEvent>

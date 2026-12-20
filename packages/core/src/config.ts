@@ -18,6 +18,17 @@ export interface CoreConfig {
   monthlyMediaBudgetBytes: number
   callLimits: CallLimits
   callHeartbeatMs: number
+  /** Push services this server may call. A leading dot also allows any subdomain. */
+  pushHosts: string[]
+  /** One device gets at most one push per channel in this time while the app stays closed. */
+  pushIntervalMs: number
+  pushTtlSeconds: number
+  /**
+   * Push services may reject an address in the first seconds after the browser got it. Within
+   * this time, the server tries again instead of forgetting the address.
+   */
+  pushSettleMs: number
+  pushRetryMs: number
 }
 
 export const DEFAULT_CALL_LIMITS: CallLimits = {
@@ -46,5 +57,17 @@ export function defaultConfig(sessionSigningKey: string): CoreConfig {
     monthlyMediaBudgetBytes: 800 * 1_000_000_000,
     callLimits: DEFAULT_CALL_LIMITS,
     callHeartbeatMs: 30_000,
+    pushHosts: [
+      'fcm.googleapis.com',
+      // Used by Chromium builds outside the stable Chrome channel.
+      'jmt17.google.com',
+      '.push.apple.com',
+      '.push.services.mozilla.com',
+      '.notify.windows.com',
+    ],
+    pushIntervalMs: 60_000,
+    pushTtlSeconds: 86_400,
+    pushSettleMs: 60_000,
+    pushRetryMs: 5_000,
   }
 }

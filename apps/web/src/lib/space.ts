@@ -74,6 +74,7 @@ import {
   verifyMemberKeys,
 } from '@exedra/crypto'
 import { isApiError, memberRequest, spaceRequest } from './api.ts'
+import type { PushKeys } from './push.ts'
 import type { SecureStore } from './db.ts'
 import type { Keyring } from './keyring.ts'
 import {
@@ -190,6 +191,7 @@ export class SpaceClient {
   private deviceCache: DeviceKeys | null = null
   private pendingSync: Promise<void> | null = null
   private stopped = false
+  private connected = false
 
   constructor(host: SpaceHost, spaceId: string) {
     this.host = host
@@ -447,6 +449,7 @@ export class SpaceClient {
       channels,
       peer: item.peer ?? null,
       joinedAt: item.joinedAt,
+      muted: snap.muted,
     }
     const safety: Record<string, string> = {}
     for (const m of members) {
@@ -1062,9 +1065,42 @@ export class SpaceClient {
       case 'space_removed':
         this.host.removed(this.spaceId)
         break
-      case 'hello':
+      case 'hello': {
+        // After a lost connection the open channel may have missed messages.
+        const active = this.host.activeChannel()
+        if (this.connected && active && this.snapshot?.channels.some((c) => c.id === active)) {
+          await this.loadLatest(active)
+        }
+        this.connected = true
         break
+      }
     }
+  }
+
+  // ---------- Notifications ----------
+
+  /** Tells the space where this device receives pushes, if it does not know already. */
+  async updatePush(keys: PushKeys | null): Promise<void> {
+    const registered = this.snapshot?.push
+    if (registered === undefined || this.stopped) return
+    const slot = `push:${this.spaceId}`
+    const known = await this.host.db.get<string>(slot)
+    if (!keys) {
+      if (!registered && known === null) return
+      await this.call('DELETE', '/push')
+      await this.host.db.delete(slot)
+    } else {
+      if (registered && known === keys.endpoint) return
+      await this.call('PUT', '/push', keys)
+      await this.host.db.put(slot, keys.endpoint)
+    }
+    if (this.snapshot) this.snapshot.push = keys !== null
+  }
+
+  /** Mutes a channel, or the whole space with an empty id, on all devices of the account. */
+  async setMuted(channelId: string, muted: boolean): Promise<void> {
+    await this.call('PUT', '/mute', { channelId, muted })
+    await this.refresh()
   }
 
   // ---------- Calls ----------

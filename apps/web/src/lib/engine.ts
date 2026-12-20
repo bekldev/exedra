@@ -32,10 +32,12 @@ import {
   sealSpaceName,
   spaceTicketCommitment,
 } from '@exedra/crypto'
+import { watchActivity } from './activity.ts'
 import { api, isApiError, spaceRequest } from './api.ts'
 import type { SecureStore } from './db.ts'
 import { Keyring } from './keyring.ts'
 import { NotReadyError, SpaceClient, type SpaceHost, prepareMembership } from './space.ts'
+import { PushClient, closeNotifications } from './push.ts'
 import { SocketManager } from './socket.ts'
 import { type ChatMessage, navigate, store } from './store.ts'
 
@@ -52,6 +54,7 @@ export class Engine implements SpaceHost {
   readonly keyring: Keyring
   readonly accountId: string
   readonly deviceId: string
+  readonly push: PushClient
   private readonly accountKey: Uint8Array
   private readonly clients = new Map<string, SpaceClient>()
   private readonly epochListeners = new Set<(spaceId: string) => void>()
@@ -63,6 +66,7 @@ export class Engine implements SpaceHost {
   private active: { spaceId: string; channelId: string } | null = null
   private keyringReload: Promise<void> | null = null
   private wasOffline = false
+  private stopWatching: (() => void) | null = null
   private stopped = false
 
   private constructor(
@@ -76,6 +80,7 @@ export class Engine implements SpaceHost {
     this.accountKey = accountKey
     this.accountId = account.accountId
     this.deviceId = account.deviceId
+    this.push = new PushClient(account.pushKey, () => this.updatePush())
   }
 
   static async start(
@@ -102,12 +107,14 @@ export class Engine implements SpaceHost {
     for (const item of keyring.listSpaces()) await engine.addClient(item.spaceId)
     keyring.onChange(() => void engine.onKeyringChange())
     engine.connect()
+    void engine.push.start()
     void engine.syncAll()
     return engine
   }
 
   stop(): void {
     this.stopped = true
+    this.stopWatching?.()
     for (const timer of this.retries.values()) clearTimeout(timer)
     this.retries.clear()
     this.sockets?.close()
@@ -281,6 +288,7 @@ export class Engine implements SpaceHost {
   private async syncSpace(client: SpaceClient): Promise<void> {
     try {
       await client.sync()
+      await client.updatePush(this.push.keys).catch(() => undefined)
       await this.processMailbox(client.spaceId)
     } catch (err) {
       if (isApiError(err, 'not_found')) {
@@ -353,6 +361,7 @@ export class Engine implements SpaceHost {
     this.sockets?.setSpaces([...this.clients.keys()])
     if (fromKeyring) await this.keyring.updateSpace(spaceId, () => null).catch(() => undefined)
     await this.db.delete(`group:${spaceId}`)
+    await this.db.delete(`push:${spaceId}`)
     await this.db.deletePrefix(`kp:${spaceId}:`)
     await this.db.deletePrefix(`kplr:${spaceId}:`)
     const route = store.get().route
@@ -407,6 +416,26 @@ export class Engine implements SpaceHost {
       },
     )
     this.sockets.setSpaces([...this.clients.keys()])
+    this.stopWatching = watchActivity((active) => {
+      this.sockets?.setActive(active)
+      if (active) this.clearNotifications()
+    })
+  }
+
+  /** What the person sees in the app needs no notification any more. */
+  private clearNotifications(): void {
+    void closeNotifications().catch(() => undefined)
+    if (this.active) void closeNotifications(this.active.channelId).catch(() => undefined)
+  }
+
+  private updatePush(): void {
+    for (const client of this.clients.values()) {
+      void client.updatePush(this.push.keys).catch(() => undefined)
+    }
+  }
+
+  setMuted(spaceId: string, channelId: string, muted: boolean): Promise<void> {
+    return this.require(spaceId).setMuted(channelId, muted)
   }
 
   private async onAccountEvent(event: AccountEvent): Promise<void> {
@@ -429,6 +458,7 @@ export class Engine implements SpaceHost {
     this.active = spaceId && channelId ? { spaceId, channelId } : null
     if (!spaceId || !channelId) return
     store.set((s) => ({ unread: { ...s.unread, [channelId]: 0 } }))
+    this.clearNotifications()
     const client = this.clients.get(spaceId)
     if (client) void client.loadLatest(channelId).catch(() => undefined)
   }

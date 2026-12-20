@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import type { CallParticipant, ChannelKind, Role, SpaceKind } from '@exedra/protocol'
+import type { PushState } from './push.ts'
 
 export interface ChatMessage {
   seq: number
@@ -44,6 +45,8 @@ export interface SpaceView {
   /** Direct messages: who the other person is in the guild the invite came through. */
   peer: { spaceId: string; memberId: string } | null
   joinedAt: number
+  /** Muted channels; an empty string mutes the whole space. */
+  muted: string[]
 }
 
 /**
@@ -95,6 +98,8 @@ export interface AppState {
   safety: Record<string, string>
   calls: Record<string, CallParticipant[]>
   online: boolean
+  /** Notifications on this device. */
+  push: PushState
   route: Route
   notice: string | null
 }
@@ -184,6 +189,7 @@ export const store = new Store<AppState>({
   phase: 'loading',
   ...emptyState,
   online: true,
+  push: 'starting',
   route: parseRoute(location.hash),
   notice: null,
 })

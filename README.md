@@ -9,6 +9,7 @@ Exedra is a chat platform similar to Discord in which the operator cannot read a
 - **Accounts** are protected by a passkey. An account key, unwrapped with the passkey's PRF extension or handed over by a one-time link from another device, opens an encrypted keyring on the server with all memberships. For passkeys without PRF support, a recovery code can unlock the account key after signing in. The server stores only the sealed key, never the code.
 - **Pseudonyms**: inside each server or direct message, members and devices have their own random ids. The stored data does not show which account belongs to which server.
 - **What the operator can still see**: IP addresses, when requests happen and how large they are. Someone watching live traffic can therefore guess who is active where. Exedra does not hide this.
+- **Notifications** say only that there is something new, never what or from whom. Where a tap leads is encrypted for the receiving browser. The push services of Google, Apple, Mozilla and Microsoft see when a device gets a push. Each server stores a device's push address encrypted with a key derived from `SESSION_SIGNING_KEY`, which is not in the database, so the stored data does not link pseudonyms. If that key changes, devices register again the next time the app opens. Apps tell the server whether they are in use at the moment; this is not kept.
 
 ## Deploying to Cloudflare (recommended)
 

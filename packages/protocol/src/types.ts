@@ -18,6 +18,8 @@ export interface AccountResponse {
   wrappedKey: string | null
   /** The account key sealed with the recovery code, if the account has one. */
   recoveryKey: string | null
+  /** The key browsers need to subscribe to this server's pushes. */
+  pushKey: string
 }
 
 export interface SessionStarted {
@@ -104,6 +106,10 @@ export interface SpaceSnapshot {
   channels: SpaceChannel[]
   invites: SpaceInvite[]
   calls: Record<string, CallParticipant[]>
+  /** This device receives pushes for the space. */
+  push: boolean
+  /** Channels this member muted on all devices; an empty string mutes the whole space. */
+  muted: string[]
   mls: MlsStatus
 }
 
@@ -222,6 +228,16 @@ export interface PullResponse {
   requiresImmediateRenegotiation: boolean
   tracks: PulledTrack[]
 }
+
+// ---------- Notifications ----------
+
+/**
+ * What a push carries, encrypted for the receiving browser: only where a tap leads. The
+ * message itself and its author stay out of it.
+ */
+export type PushPayload =
+  | { v: 2; type: 'message'; kind: SpaceKind; spaceId: string; channelId: string }
+  | { v: 2; type: 'request' }
 
 // ---------- Events ----------
 

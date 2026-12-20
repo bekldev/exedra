@@ -1,5 +1,12 @@
-import { fromBase64Url, fromUtf8, randomId, toBase64Url, utf8 } from '@exedra/protocol'
-import type { MediaProvider, PasskeyVerifier } from '../src/index.ts'
+import {
+  type PushPayload,
+  fromBase64Url,
+  fromUtf8,
+  randomId,
+  toBase64Url,
+  utf8,
+} from '@exedra/protocol'
+import type { MediaProvider, PasskeyVerifier, PushAddress, PushSender } from '../src/index.ts'
 
 /**
  * Test-only passkey verifier. It checks the challenge round-trip but no signatures, so it must
@@ -60,6 +67,28 @@ export function fakeAuthenticationResponse(
       clientDataJSON: toBase64Url(utf8(JSON.stringify({ challenge }))),
       signature: `sig:${credentialId}`,
       userHandle: userId,
+    },
+  }
+}
+
+/** Every push the fake sender got, by endpoint. The actors run in the same process as the tests. */
+const pushes = new Map<string, { address: PushAddress; payload: PushPayload }[]>()
+
+export function pushesTo(endpoint: string) {
+  return pushes.get(endpoint) ?? []
+}
+
+/** Records pushes instead of sending them. Endpoints that contain `gone` count as expired. */
+/** Shorter waiting times, so that tests see a new push address both settle and expire. */
+export const PUSH_TIMES = { pushSettleMs: 2000, pushRetryMs: 300 }
+
+/** Addresses with 'gone' never work, those with 'fresh' only from the third attempt on. */
+export function createFakePush(): PushSender {
+  return {
+    async send(address, payload) {
+      pushes.set(address.endpoint, [...pushesTo(address.endpoint), { address, payload }])
+      const early = address.endpoint.includes('fresh') && pushesTo(address.endpoint).length < 3
+      return early || address.endpoint.includes('gone') ? 'gone' : 'sent'
     },
   }
 }
