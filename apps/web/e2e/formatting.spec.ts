@@ -56,7 +56,9 @@ test('messages show links, bold, italic and code', async ({ browser }) => {
   await message.getByRole('button', { name: 'Bearbeiten' }).click()
   await expect(composer).toHaveValue(/^\*\*wichtig\*\* und \*schräg\*/)
 
-  // Nothing is loaded from the linked page.
-  expect(requests.filter((url) => url.includes('example.org'))).toEqual([])
+  // Everything comes from the server itself, so nothing is loaded from the linked page.
+  const { origin } = new URL(page.url())
+  expect(requests.length).toBeGreaterThan(0)
+  expect(requests.filter((url) => new URL(url).origin !== origin)).toEqual([])
   await context.close()
 })
