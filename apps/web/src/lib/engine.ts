@@ -47,8 +47,17 @@ import { Keyring } from './keyring.ts'
 import { NotReadyError, SpaceClient, type SpaceHost, prepareMembership } from './space.ts'
 import { PushClient, closeNotifications } from './push.ts'
 import { SearchIndex } from './search.ts'
+import { TYPING_EVERY_MS } from './presence.ts'
 import { SocketManager } from './socket.ts'
-import { type ChatMessage, type MessageDraft, type MessageRef, navigate, store } from './store.ts'
+import {
+  type ChatMessage,
+  type MessageDraft,
+  type MessageRef,
+  SHARE_NOTHING,
+  type Share,
+  navigate,
+  store,
+} from './store.ts'
 import {
   type AccountSecrets,
   RECOVERY,
@@ -104,6 +113,8 @@ export class Engine implements SpaceHost {
   private sockets: SocketManager | null = null
   private active: { spaceId: string; channelId: string } | null = null
   private keyringReload: Promise<void> | null = null
+  /** When this device last said that the person is typing, by channel. */
+  private readonly typingSent = new Map<string, number>()
   private wasOffline = false
   private stopWatching: (() => void) | null = null
   private stopped = false
@@ -477,6 +488,7 @@ export class Engine implements SpaceHost {
       }
     }
     for (const id of [...this.clients.keys()]) if (!wanted.has(id)) void this.forgetSpace(id, false)
+    this.applyShare()
     const root = this.keyring.getRoot()
     store.set((s) => ({
       verified: root.verified,
@@ -591,6 +603,8 @@ export class Engine implements SpaceHost {
         mentioned: without(s.mentioned, channels),
         quoted: without(s.quoted, channels),
         detached: without(s.detached, channels),
+        typing: without(s.typing, channels),
+        presence: without(s.presence, new Set([spaceId])),
         search: s.search?.spaceId === spaceId ? null : s.search,
       }
     })
@@ -630,8 +644,19 @@ export class Engine implements SpaceHost {
           const client = this.clients.get(spaceId)
           if (client) void this.syncSpace(client)
         },
+        onState: (spaceId, open) => {
+          // Without a connection nobody's status is known.
+          if (!open && store.get().presence[spaceId]) {
+            store.set((s) => ({
+              presence: Object.fromEntries(
+                Object.entries(s.presence).filter(([id]) => id !== spaceId),
+              ),
+            }))
+          }
+        },
       },
     )
+    this.applyShare()
     this.sockets.setSpaces([...this.clients.keys()])
     this.stopWatching = watchActivity((active) => {
       this.sockets?.setActive(active)
@@ -649,6 +674,46 @@ export class Engine implements SpaceHost {
     for (const client of this.clients.values()) {
       void client.updatePush(this.push.keys).catch(() => undefined)
     }
+  }
+
+  // ---------- Online status and typing ----------
+
+  /** Lets the other members see when this person is online or typing, on all their devices. */
+  async setShare(change: Partial<Share>): Promise<void> {
+    await this.keyring.updateRoot((root) => ({
+      ...root,
+      share: { ...SHARE_NOTHING, ...root.share, ...change },
+    }))
+    this.applyShare()
+  }
+
+  private applyShare(): void {
+    const share = this.keyring.getRoot().share ?? SHARE_NOTHING
+    const before = store.get().share
+    if (before.online === share.online && before.typing === share.typing) return
+    store.set({
+      share,
+      ...(share.online ? {} : { presence: {} }),
+      ...(share.typing ? {} : { typing: {} }),
+    })
+    this.sockets?.setShare(share)
+  }
+
+  /** Called while the person types; tells the others now and then. */
+  typing(spaceId: string, channelId: string): void {
+    if (!store.get().share.typing) return
+    const now = Date.now()
+    if (now - (this.typingSent.get(channelId) ?? 0) < TYPING_EVERY_MS) return
+    this.typingSent.set(channelId, now)
+    const sealed = this.clients.get(spaceId)?.sealTyping(channelId)
+    sealed
+      ?.then((data) => this.sockets?.send(spaceId, { v: 2, type: 'typing', data }))
+      .catch(() => undefined)
+  }
+
+  /** After a message, the next key press counts as typing again right away. */
+  stoppedTyping(channelId: string): void {
+    this.typingSent.delete(channelId)
   }
 
   setMuted(spaceId: string, channelId: string, muted: boolean): Promise<void> {

@@ -12,6 +12,7 @@ import {
   type SocketAttachment,
   type ServerEvent,
   type SocketHub,
+  type SocketState,
   type SqlStorage,
   type SqlValue,
   createActor,
@@ -130,9 +131,15 @@ class DoSockets implements SocketHub {
     return n
   }
 
-  setActive(connId: string, active: boolean): void {
+  list(): SocketAttachment[] {
+    const all: SocketAttachment[] = []
+    this.each((_ws, a) => all.push(a))
+    return all
+  }
+
+  update(connId: string, state: SocketState): void {
     this.each((ws, a) => {
-      if (a.connId === connId) ws.serializeAttachment({ ...a, active })
+      if (a.connId === connId) ws.serializeAttachment({ ...a, ...state })
     })
   }
 }
@@ -243,6 +250,17 @@ export function createCloudflareApp(options: CloudflareAppOptions) {
         } catch {
           // Already closed.
         }
+        this.closed(ws)
+      }
+
+      override async webSocketError(ws: WebSocket): Promise<void> {
+        this.closed(ws)
+      }
+
+      private closed(ws: WebSocket): void {
+        const a = ws.deserializeAttachment() as SocketAttachment | null
+        const actor = this.actor as { socketClosed?: (a: SocketAttachment) => void }
+        if (a) actor.socketClosed?.(a)
       }
 
       override async alarm(): Promise<void> {

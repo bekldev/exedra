@@ -29,6 +29,8 @@ import {
   randomKey,
   deriveDeviceKeys,
   sealChannelName,
+  sealTyping,
+  openTyping,
   sealInviteKey,
   sealInvitePreview,
   sealLinkTransfer,
@@ -185,6 +187,18 @@ describe('space keys and history', () => {
     const profile = await sealProfile(keys, spaceId, 'member_alice', { v: 2, displayName: 'Ada' })
     expect((await openProfile(keys, spaceId, 'member_alice', profile)).displayName).toBe('Ada')
     await expect(openProfile(keys, spaceId, 'member_bob01', profile)).rejects.toThrow()
+  })
+
+  it('seals where someone types, readable only for that member in that space', async () => {
+    const keys = [createSpaceKey(), createSpaceKey()]
+    const notice = { channelId, at: 1_700_000_000_000 }
+    const data = await sealTyping(keys, spaceId, 'member_alice', notice)
+    expect(data).not.toContain(channelId)
+    expect(await openTyping(keys, spaceId, 'member_alice', data)).toEqual(notice)
+    // A server cannot pass it off as someone else's or move it to another space.
+    await expect(openTyping(keys, spaceId, 'member_bob01', data)).rejects.toThrow()
+    await expect(openTyping(keys, 'space_000002', 'member_alice', data)).rejects.toThrow()
+    await expect(openTyping([createSpaceKey()], spaceId, 'member_alice', data)).rejects.toThrow()
   })
 
   it('derives a different device pseudonym per space', () => {

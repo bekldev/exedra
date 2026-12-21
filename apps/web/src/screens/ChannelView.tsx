@@ -41,7 +41,16 @@ import {
   mentionTargets,
   suggestMentions,
 } from '../lib/mentions.ts'
-import { dmPeer, errorKey, useDmName, useEngine, useNames, useVerified } from '../lib/hooks.ts'
+import { PresenceDot, presenceLabel, typingText } from '../components/Presence.tsx'
+import {
+  dmPeer,
+  errorKey,
+  useDmName,
+  useEngine,
+  useNames,
+  usePresence,
+  useVerified,
+} from '../lib/hooks.ts'
 import {
   type ChannelView as ChannelInfo,
   type ChatMessage,
@@ -204,6 +213,9 @@ export function ChannelView({
   const isVerified = useVerified()
   const channelId = channel.id
   const spaceId = space.spaceId
+  const presence = usePresence(spaceId)
+  const typers = useApp((s) => s.typing[channelId])
+  const typing = Object.keys(typers ?? {}).map(names)
   const messages = useApp((s) => s.messages[channelId] ?? EMPTY)
   const more = useApp((s) => s.more[channelId] ?? false)
   const status = useApp((s) => s.status[spaceId])
@@ -482,6 +494,7 @@ export function ChannelView({
     if (files.length > 0 && !editing) return sendFiles(text)
     const before = draft
     setDraft('')
+    engine.stoppedTyping(channelId)
     try {
       if (editing) {
         await engine.editText(spaceId, channelId, editing, text)
@@ -571,7 +584,13 @@ export function ChannelView({
           <div className="titles">
             <h1 className="headline-md">{title}</h1>
             {dm ? (
-              <p className="body-sm muted">
+              <p className="body-sm muted presence">
+                {presence && peer ? (
+                  <>
+                    <PresenceDot state={presence(peer.memberId)} />
+                    <span>{presenceLabel(presence(peer.memberId))} ·</span>
+                  </>
+                ) : null}
                 {peerVerified
                   ? t('safety.verified')
                   : peer
@@ -845,6 +864,8 @@ export function ChannelView({
                   setCaret(e.target.selectionStart)
                   setChoice(0)
                   if (!mentionQuery(e.target.value, e.target.selectionStart)) setDismissed(null)
+                  if (!e.target.value.trim()) engine.stoppedTyping(channelId)
+                  else if (!editing) engine.typing(spaceId, channelId)
                 }}
                 onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
                 onKeyDown={onKeyDown}
@@ -886,7 +907,9 @@ export function ChannelView({
                 {error}
               </p>
             ) : null}
-            {!editing && progress === null && !error ? (
+            {typing.length > 0 && !editing && progress === null && !error ? (
+              <p className="composer-note typing-note">{typingText(typing)}</p>
+            ) : !editing && progress === null && !error ? (
               <p className="composer-note format-hint" id={`format-${channelId}`}>
                 <strong>**{t('format.bold')}**</strong> <em>*{t('format.italic')}*</em>{' '}
                 <code>`{t('format.code')}`</code> <code>```{t('format.block')}```</code>

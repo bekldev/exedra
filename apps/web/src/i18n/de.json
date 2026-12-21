@@ -219,6 +219,9 @@
   "notice.noPrf": "Dein Passkey kann deinen Kontoschlüssel nicht entsperren, weil er PRF nicht unterstützt. Der Schlüssel liegt nur auf diesem Gerät. Erstelle einen Wiederherstellungscode, damit du den Zugang nicht verlierst.",
   "notice.sendFailed": "Deine Nachricht mit Dateien wurde nicht gesendet. Bitte versuche es erneut.",
   "notice.unlockLost": "Dein Konto hat neue Schlüssel bekommen, und eine deiner bisherigen Möglichkeiten zum Entsperren gilt nicht mehr. Erstelle einen neuen Wiederherstellungscode, damit du den Zugang nicht verlierst.",
+  "presence.away": "Abwesend",
+  "presence.offline": "Offline",
+  "presence.online": "Online",
   "push.allow": "Erlauben",
   "push.askIntro": "Exedra meldet sich bei neuen Nachrichten, auch wenn die App geschlossen ist. Dein Browser fragt dafür einmal um Erlaubnis.",
   "push.denied": "Dein Browser blockiert Benachrichtigungen für Exedra. Du kannst sie in den Website-Einstellungen des Browsers wieder erlauben.",
@@ -330,7 +333,14 @@
   "settings.themeLight": "Hell",
   "settings.themeSystem": "System",
   "settings.title": "Einstellungen",
+  "share.intro": "Beides ist zuerst aus und gilt auf all deinen Geräten. Den Status der anderen siehst du nur, wenn du deinen eigenen teilst. In welchem Kanal du schreibst, ist verschlüsselt und für den Server nicht lesbar.",
+  "share.online": "Zeigen, wann ich online bin",
+  "share.title": "Online-Status und Tippen",
+  "share.typing": "Zeigen, wann ich schreibe",
   "space.waitingName": "Wartet auf Schlüssel",
   "time.today": "Heute, {date}",
-  "time.yesterday": "Gestern, {date}"
+  "time.yesterday": "Gestern, {date}",
+  "typing.many": "Mehrere Personen schreiben …",
+  "typing.one": "{name} schreibt …",
+  "typing.two": "{first} und {second} schreiben …"
 }

@@ -45,7 +45,7 @@ function spaceKey(keys: string[], index: number): Uint8Array {
   return fromBase64Url(key)
 }
 
-type Purpose = 'name' | 'profile' | 'invite'
+type Purpose = 'name' | 'profile' | 'invite' | 'typing'
 
 function subkey(keys: string[], index: number, purpose: Purpose): Uint8Array {
   return derive(spaceKey(keys, index), `exedra space v2 ${purpose}`)
@@ -121,6 +121,39 @@ export async function openProfile(
 ): Promise<Profile> {
   const aad = context('exedra profile v2', spaceId, memberId)
   return decodeJson(ProfileSchema, await openIndexed(keys, 'profile', aad, data))
+}
+
+// ---------- Typing ----------
+
+/** Seals in which channel a member is typing, so that the server only passes it on. */
+export function sealTyping(
+  keys: string[],
+  spaceId: string,
+  memberId: string,
+  typing: { channelId: string; at: number },
+) {
+  const aad = context('exedra typing v2', spaceId, memberId)
+  const plaintext = utf8(JSON.stringify([typing.channelId, typing.at]))
+  return sealIndexed(keys, current(keys), 'typing', aad, plaintext)
+}
+
+export async function openTyping(
+  keys: string[],
+  spaceId: string,
+  memberId: string,
+  data: string,
+): Promise<{ channelId: string; at: number }> {
+  const aad = context('exedra typing v2', spaceId, memberId)
+  const value: unknown = JSON.parse(fromUtf8(await openIndexed(keys, 'typing', aad, data)))
+  if (
+    !Array.isArray(value) ||
+    typeof value[0] !== 'string' ||
+    typeof value[1] !== 'number' ||
+    value.length !== 2
+  ) {
+    throw new CryptoFormatError('malformed typing notice')
+  }
+  return { channelId: value[0], at: value[1] }
 }
 
 // ---------- Messages ----------

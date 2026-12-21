@@ -219,6 +219,9 @@
   "notice.noPrf": "Your passkey cannot unlock your account key because it does not support PRF. The key is stored only on this device. Create a recovery code so you do not lose access.",
   "notice.sendFailed": "Your message with files was not sent. Please try again.",
   "notice.unlockLost": "Your account got new keys, and one of your ways to unlock it no longer works. Create a new recovery code so you do not lose access.",
+  "presence.away": "Away",
+  "presence.offline": "Offline",
+  "presence.online": "Online",
   "push.allow": "Allow",
   "push.askIntro": "Exedra lets you know about new messages, even when the app is closed. Your browser asks for permission once.",
   "push.denied": "Your browser blocks notifications for Exedra. You can allow them again in the browser's site settings.",
@@ -330,7 +333,14 @@
   "settings.themeLight": "Light",
   "settings.themeSystem": "System",
   "settings.title": "Settings",
+  "share.intro": "Both are off at first and apply to all your devices. You only see the status of others if you share your own. Which channel you type in is encrypted and unreadable for the server.",
+  "share.online": "Show when I am online",
+  "share.title": "Online status and typing",
+  "share.typing": "Show when I am typing",
   "space.waitingName": "Waiting for keys",
   "time.today": "Today, {date}",
-  "time.yesterday": "Yesterday, {date}"
+  "time.yesterday": "Yesterday, {date}",
+  "typing.many": "Several people are typing …",
+  "typing.one": "{name} is typing …",
+  "typing.two": "{first} and {second} are typing …"
 }

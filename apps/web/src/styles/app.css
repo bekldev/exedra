@@ -1123,6 +1123,20 @@ button.quote:hover {
   background: var(--ex-secondary);
   flex-shrink: 0;
 }
+.dot.is-away {
+  background: transparent;
+  box-shadow: inset 0 0 0 2px var(--ex-secondary);
+}
+.dot.is-offline {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--ex-outline);
+}
+.presence {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 6px;
+}
 
 /* ---------- Lists on the home page ---------- */
 

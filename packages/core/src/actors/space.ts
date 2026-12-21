@@ -76,6 +76,8 @@ export interface Who {
 export class SpaceActor {
   private readonly limits = new TokenBuckets(120, 20)
   private readonly wsLimits = new TokenBuckets(30, 5)
+  /** The last presence list sent, so that unchanged ones are not sent again. */
+  private presence = ''
 
   /** When a device last got a push for a channel. Losing it only means one more push. */
   private readonly pushedAt = new Map<string, number>()
@@ -1171,10 +1173,55 @@ export class SpaceActor {
     } catch {
       return
     }
-    const event = SpaceClientEvent.safeParse(raw)
-    if (!event.success) return
-    this.env.sockets.setActive(attachment.connId, event.data.active)
-    if (event.data.active) this.seen(attachment.subject)
+    const parsed = SpaceClientEvent.safeParse(raw)
+    if (!parsed.success) return
+    const event = parsed.data
+    const { connId } = attachment
+    switch (event.type) {
+      case 'active':
+        this.env.sockets.update(connId, { active: event.active })
+        if (event.active) this.seen(attachment.subject)
+        if (attachment.online) this.sharePresence(false)
+        break
+      case 'share':
+        this.env.sockets.update(connId, { online: event.online, typing: event.typing })
+        if (event.online || attachment.online) this.sharePresence(event.online)
+        break
+      case 'typing':
+        // Only those who share it themselves see it. Which channel stays sealed.
+        if (attachment.typing !== true) return
+        this.env.sockets.send(
+          { v: 2, type: 'typing', memberId: attachment.subject, data: event.data },
+          (a) => a.typing === true && a.subject !== attachment.subject,
+        )
+        break
+    }
+  }
+
+  socketClosed(attachment: SocketAttachment): void {
+    if (attachment.online) this.sharePresence(false, attachment.connId)
+  }
+
+  /**
+   * Tells those who share their status which members are online. Someone who does not share
+   * theirs sees no one, and no one sees them.
+   */
+  private sharePresence(always: boolean, closed?: string): void {
+    const active = new Map<string, boolean>()
+    for (const a of this.env.sockets.list()) {
+      if (a.connId === closed || a.online !== true) continue
+      active.set(a.subject, active.get(a.subject) === true || a.active === true)
+    }
+    const members = [...active]
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([memberId, isActive]) => ({ memberId, active: isActive }))
+    const key = JSON.stringify(members)
+    if (!always && key === this.presence) return
+    this.presence = key
+    this.env.sockets.send(
+      { v: 2, type: 'presence', members },
+      (a) => a.online === true && a.connId !== closed,
+    )
   }
 
   // ---------- Notifications ----------
