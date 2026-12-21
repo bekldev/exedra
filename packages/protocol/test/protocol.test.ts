@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   CommitRequest,
   DisplayName,
+  Emoji,
   KeyringRoot,
   MessageContent,
   decodeJson,
@@ -66,6 +67,15 @@ describe('client payloads', () => {
     expect(() => decodeJson(MessageContent, bad)).toThrow()
     const bad2 = encodeJson({ v: 2, t: 'script', body: 'x', rev: 0 })
     expect(() => decodeJson(MessageContent, bad2)).toThrow()
+  })
+
+  it('accepts exactly one emoji as a reaction', () => {
+    for (const ok of ['👍', '👍🏽', '❤️', '1️⃣', '🇩🇪', '👩‍👩‍👧‍👦', '🏴󠁧󠁢󠁥󠁮󠁧󠁿', '🏳️‍🌈', '✌🏿']) {
+      expect(Emoji.safeParse(ok).success, ok).toBe(true)
+    }
+    for (const bad of ['', 'a', '1', '👍👍', '👍 ', 'ok👍', '🇩', '<b>', '\u200d']) {
+      expect(Emoji.safeParse(bad).success, bad).toBe(false)
+    }
   })
 
   it('requires a 32-byte seed in the keyring root', () => {

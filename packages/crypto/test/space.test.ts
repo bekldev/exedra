@@ -24,6 +24,7 @@ import {
   openLinkTransfer,
   openMailbox,
   openProfile,
+  openReaction,
   openSpaceName,
   randomKey,
   deriveDeviceKeys,
@@ -33,6 +34,7 @@ import {
   sealLinkTransfer,
   sealMailbox,
   sealProfile,
+  sealReaction,
   sealSpaceName,
   signWithDevice,
   unwrapAccountKey,
@@ -142,6 +144,34 @@ describe('space keys and history', () => {
     await expect(decryptMessage(keys, { ...ctx, memberId: 'member_bob01' }, data)).rejects.toThrow()
     const other = await deviceSigner()
     expect((await decryptMessage(keys, ctx, data)).verify(other.pub)).toBe(false)
+  })
+
+  it('seals reactions to one message and hides which emojis they hold', async () => {
+    const keys = [createSpaceKey()]
+    const device = await deviceSigner()
+    const ctx = {
+      spaceId,
+      channelId,
+      keyIndex: 0,
+      memberId: 'member_alice',
+      mdid: 'mdid_alice1',
+      msgId: 'msg_00000001',
+    }
+    const react = (emojis: string[]) =>
+      sealReaction(keys, ctx, { v: 2, t: 'reaction', emojis }, device.sign)
+    const data = await react(['👍'])
+    const opened = await openReaction(keys, ctx, data)
+    expect(opened.content.emojis).toEqual(['👍'])
+    expect(opened.verify(device.pub)).toBe(true)
+    expect(opened.verify((await deviceSigner()).pub)).toBe(false)
+    const many = ['❤️', '🎉', '👩‍👩‍👧‍👦', '🏴󠁧󠁢󠁥󠁮󠁧󠁿']
+    expect((await react(many)).length).toBe(data.length)
+
+    await expect(openReaction(keys, { ...ctx, msgId: 'msg_00000002' }, data)).rejects.toThrow()
+    await expect(openReaction(keys, { ...ctx, memberId: 'member_bob01' }, data)).rejects.toThrow()
+    // A reaction cannot pass as a message.
+    await expect(decryptMessage(keys, ctx, data)).rejects.toThrow()
+    await expect(react(['kein Emoji'])).rejects.toThrow()
   })
 
   it('encrypts names and profiles so they open only in their place', async () => {

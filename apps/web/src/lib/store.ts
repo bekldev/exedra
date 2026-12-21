@@ -2,6 +2,23 @@ import { useSyncExternalStore } from 'react'
 import type { Attachment, CallParticipant, ChannelKind, Role, SpaceKind } from '@exedra/protocol'
 import type { PushState } from './push.ts'
 
+export interface MessageRef {
+  seq: number
+  msgId: string
+}
+
+/** What a person writes, with mention marks in the body. */
+export interface MessageDraft {
+  body: string
+  reply: MessageRef | null
+  mentions: string[]
+}
+
+export interface Reaction {
+  memberId: string
+  emojis: string[]
+}
+
 export interface ChatMessage {
   seq: number
   msgId: string
@@ -10,6 +27,11 @@ export interface ChatMessage {
   ts: number
   body: string
   files: Attachment[]
+  /** The message this one answers. */
+  reply: MessageRef | null
+  /** Member ids for the mention marks in the body, in their order. */
+  mentions: string[]
+  reactions: Reaction[]
   rev: number
   edited: boolean
   /** The space key for this message has not reached this device yet. */
@@ -93,6 +115,10 @@ export interface AppState {
   /** Whether older messages exist on the server for a channel. */
   more: Record<string, boolean>
   unread: Record<string, number>
+  /** Channels with unread messages that mention or answer this person. */
+  mentioned: Record<string, boolean>
+  /** Answered messages outside the loaded history, by channel and number; null if deleted. */
+  quoted: Record<string, Record<number, ChatMessage | null>>
   /** Confirmed safety codes, keyed by `spaceId:memberId`. */
   verified: Record<string, { fingerprint: string; at: number }>
   /** Current safety code fingerprints, keyed by `spaceId:memberId`. */
@@ -181,6 +207,8 @@ export const emptyState = {
   messages: {},
   more: {},
   unread: {},
+  mentioned: {},
+  quoted: {},
   verified: {},
   safety: {},
   calls: {},

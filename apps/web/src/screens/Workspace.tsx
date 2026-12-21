@@ -132,6 +132,7 @@ function AccountBar() {
 function GuildSidebar({ guild, onModal }: { guild: SpaceView; onModal: (m: Modal) => void }) {
   const route = useApp((s) => s.route)
   const unread = useApp((s) => s.unread)
+  const mentioned = useApp((s) => s.mentioned)
   const calls = useApp((s) => s.calls)
   const names = useNames()
   const canManage = guild.myRole === 'owner' || guild.myRole === 'admin'
@@ -162,8 +163,20 @@ function GuildSidebar({ guild, onModal }: { guild: SpaceView; onModal: (m: Modal
               <span>{c.name ?? '…'}</span>
             </span>
             {count > 0 ? (
-              <span className="badge badge-count" aria-label={t('nav.unreadCount', { count })}>
-                {count}
+              <span className="row">
+                {mentioned[c.id] ? (
+                  <span
+                    className="badge badge-count"
+                    role="img"
+                    aria-label={t('nav.mentioned')}
+                    title={t('nav.mentioned')}
+                  >
+                    @
+                  </span>
+                ) : null}
+                <span className="badge badge-count" aria-label={t('nav.unreadCount', { count })}>
+                  {count}
+                </span>
               </span>
             ) : participants.length > 0 ? (
               <span

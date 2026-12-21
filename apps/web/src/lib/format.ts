@@ -3,8 +3,11 @@
  * produces HTML, so a message can never bring markup of its own.
  */
 
+import { MENTION_MARK } from '@exedra/protocol'
+
 export type Inline =
   | { type: 'text'; text: string }
+  | { type: 'mention'; memberId: string; name: string }
   | { type: 'code'; text: string }
   | { type: 'link'; text: string; href: string }
   | { type: 'bold' | 'italic'; children: Inline[] }
@@ -22,7 +25,7 @@ const FENCE = /```(?:[\w+#.-]{1,20}(?=\n))?\n?([\s\S]*?)```/g
 const INLINE = new RegExp(
   [
     '`([^`\\n]+)`',
-    '(?<![\\p{L}\\p{N}])((?:https?://|www\\.)[^\\s<>"`]+)',
+    '(?<![\\p{L}\\p{N}])((?:https?://|www\\.)[^\\s<>"`\\ufffc]+)',
     '\\*\\*(?=[^\\s*])([^\\n]*?[^\\s])\\*\\*',
     '(?<![\\p{L}\\p{N}*])\\*(?=[^\\s*])([^\\n]*?[^\\s*])\\*(?![\\p{L}\\p{N}*])',
     '(?<![\\p{L}\\p{N}_])_(?=[^\\s_])([^\\n]*?[^\\s_])_(?![\\p{L}\\p{N}_])',
@@ -94,7 +97,42 @@ function parseInline(text: string, depth: number): Inline[] {
   return out
 }
 
-export function parseMessage(body: string): Block[] {
+export interface Mention {
+  memberId: string
+  name: string
+}
+
+/** Puts the mentions in place of their marks, which are still in reading order here. */
+function insertMentions(blocks: Block[], mentions: Mention[]): Block[] {
+  const rest = [...mentions]
+  const inText = (text: string) =>
+    text.replaceAll(MENTION_MARK, () => {
+      const mention = rest.shift()
+      return mention ? `@${mention.name}` : ''
+    })
+  const inline = (parts: Inline[]): Inline[] =>
+    parts.flatMap((part): Inline[] => {
+      if (part.type === 'bold' || part.type === 'italic') {
+        return [{ ...part, children: inline(part.children) }]
+      }
+      if (part.type === 'code') return [{ ...part, text: inText(part.text) }]
+      if (part.type !== 'text') return [part]
+      return part.text.split(MENTION_MARK).flatMap((text, i): Inline[] => {
+        const mention = i > 0 ? rest.shift() : undefined
+        return [
+          ...(mention ? [{ type: 'mention' as const, ...mention }] : []),
+          ...(text ? [{ type: 'text' as const, text }] : []),
+        ]
+      })
+    })
+  return blocks.map((block) =>
+    block.type === 'codeblock'
+      ? { ...block, text: inText(block.text) }
+      : { ...block, children: inline(block.children) },
+  )
+}
+
+export function parseMessage(body: string, mentions: Mention[] = []): Block[] {
   const blocks: Block[] = []
   const paragraph = (text: string) => {
     if (text.trim()) blocks.push({ type: 'paragraph', children: parseInline(text, 0) })
@@ -109,7 +147,7 @@ export function parseMessage(body: string): Block[] {
     if (body[from] === '\n') from++
   }
   paragraph(body.slice(from))
-  return blocks
+  return insertMentions(blocks, mentions)
 }
 
 /** Whether the end of the text lies in a code block that is still open. */

@@ -7,17 +7,23 @@ function isInvite(href: string): boolean {
   return url.origin === location.origin && url.hash.startsWith('#/invite/')
 }
 
-function render(parts: Inline[]): ReactNode[] {
+function render(parts: Inline[], me: string): ReactNode[] {
   return parts.map((part, i) => {
     switch (part.type) {
       case 'text':
         return part.text
+      case 'mention':
+        return (
+          <span key={i} className={part.memberId === me ? 'mention me' : 'mention'}>
+            @{part.name}
+          </span>
+        )
       case 'code':
         return <code key={i}>{part.text}</code>
       case 'bold':
-        return <strong key={i}>{render(part.children)}</strong>
+        return <strong key={i}>{render(part.children, me)}</strong>
       case 'italic':
-        return <em key={i}>{render(part.children)}</em>
+        return <em key={i}>{render(part.children, me)}</em>
       case 'link':
         return (
           <a
@@ -32,16 +38,27 @@ function render(parts: Inline[]): ReactNode[] {
   })
 }
 
-/** The text of a message with links, bold, italic and code. */
-export const MessageText = memo(function MessageText({ body }: { body: string }) {
-  return parseMessage(body).map((block, i) =>
+/** The text of a message with links, mentions, bold, italic and code. */
+export const MessageText = memo(function MessageText({
+  body,
+  mentions,
+  me,
+  nameOf,
+}: {
+  body: string
+  mentions: string[]
+  me: string
+  nameOf: (memberId: string) => string
+}) {
+  const named = mentions.map((memberId) => ({ memberId, name: nameOf(memberId) }))
+  return parseMessage(body, named).map((block, i) =>
     block.type === 'codeblock' ? (
       <pre key={i} className="msg-code" tabIndex={0}>
         <code>{block.text}</code>
       </pre>
     ) : (
       <p key={i} className="msg-text">
-        {render(block.children)}
+        {render(block.children, me)}
       </p>
     ),
   )

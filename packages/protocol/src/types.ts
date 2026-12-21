@@ -178,6 +178,14 @@ export interface MailboxItem {
 
 // ---------- Messages ----------
 
+/** One member's reaction to a message. The server does not see which emojis it holds. */
+export interface StoredReaction {
+  memberId: string
+  mdid: string
+  keyIndex: number
+  data: string
+}
+
 export interface StoredMessage {
   seq: number
   msgId: string
@@ -187,6 +195,7 @@ export interface StoredMessage {
   data: string
   ts: number
   editedTs: number | null
+  reactions: StoredReaction[]
 }
 
 export interface MessagesPage {
@@ -263,6 +272,15 @@ export type SpaceEvent =
   | { v: 2; type: 'message'; channelId: string; message: StoredMessage }
   | { v: 2; type: 'message_updated'; channelId: string; message: StoredMessage }
   | { v: 2; type: 'message_deleted'; channelId: string; seq: number }
+  | {
+      v: 2
+      type: 'reaction'
+      channelId: string
+      seq: number
+      memberId: string
+      /** Null when the member took the reaction back. */
+      reaction: StoredReaction | null
+    }
   | { v: 2; type: 'handshake'; seq: number }
   | { v: 2; type: 'sync' }
   | { v: 2; type: 'welcome' }

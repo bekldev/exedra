@@ -830,6 +830,56 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       expect(rest.messages.map((m) => m.seq)).toEqual([1, 3, 5, 6, 7])
     })
 
+    it('keeps one sealed reaction per member and message and deletes it with the message', async () => {
+      const h = await setup()
+      const { members, channelId } = await guildWith(h, 2)
+      const [alice, bob] = members as [Member, Member]
+      await commitPending(alice)
+      for (let i = 0; i < 3; i++) await send(alice, channelId, 0, `m${i}`)
+      const path = (seq: number) => `/c/${channelId}/messages/${seq}/reaction`
+      const list = async () =>
+        (await alice.api<MessagesPage>('GET', `/c/${channelId}/messages`)).messages
+      const socket = await alice.socket()
+
+      await bob.api('PUT', path(2), { keyIndex: 0, data: opaque('one') })
+      await alice.api('PUT', path(2), { keyIndex: 0, data: opaque('two') })
+      await bob.api('PUT', path(2), { keyIndex: 0, data: opaque('three') })
+      const reactions = [
+        { memberId: bob.memberId, mdid: bob.mdid, keyIndex: 0, data: opaque('three') },
+        { memberId: alice.memberId, mdid: alice.mdid, keyIndex: 0, data: opaque('two') },
+      ]
+      expect((await list()).map((m) => m.reactions)).toEqual([[], reactions, []])
+      await socket.next((e) => e.type === 'reaction' && e.memberId === alice.memberId)
+      expect(await socket.next((e) => e.type === 'reaction')).toEqual({
+        v: 2,
+        type: 'reaction',
+        channelId,
+        seq: 2,
+        memberId: bob.memberId,
+        reaction: { ...reactions[0], data: opaque('one') },
+      })
+
+      // Everyone can only take back their own.
+      await alice.api('DELETE', path(2))
+      expect((await list())[1]!.reactions).toEqual([reactions[0]])
+      await socket.next((e) => e.type === 'reaction' && e.reaction === null)
+      socket.close()
+      await alice.api('PUT', `/c/${channelId}/messages/2`, { keyIndex: 0, data: opaque('edited') })
+      expect((await list())[1]!.reactions).toEqual([reactions[0]])
+
+      await expectFailure(bob.api('PUT', path(9), { keyIndex: 0, data: opaque('x') }), 'not_found')
+      await expectFailure(
+        bob.api('PUT', path(1), { keyIndex: 1, data: opaque('x') }),
+        'stale_epoch',
+      )
+      await alice.api('DELETE', `/c/${channelId}/messages/2`)
+      expect((await list()).map((m) => m.reactions)).toEqual([[], []])
+      await expectFailure(
+        bob.api('PUT', path(2), { keyIndex: 0, data: opaque('late') }),
+        'not_found',
+      )
+    })
+
     it('stores encrypted files in chunks and deletes them with their message', async () => {
       const h = await setup()
       const { members, channelId } = await guildWith(h, 3)
