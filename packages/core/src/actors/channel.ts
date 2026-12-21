@@ -1,6 +1,7 @@
 import {
   type CallJoinResponse,
   type CallParticipant,
+  type ChangesPage,
   type ChannelKind,
   type MessagesPage,
   type PullResponse,
@@ -36,6 +37,9 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS files_seq ON files (seq)`,
   // One row per member and message, whatever and however much they reacted with.
   `CREATE TABLE IF NOT EXISTS reactions (seq INTEGER NOT NULL, member_id TEXT NOT NULL, mdid TEXT NOT NULL, key_index INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (seq, member_id))`,
+  // The last edit or deletion of a message, numbered in the order in which they happened.
+  `CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY, n INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS changes_n ON changes (n)`,
 ]
 
 const DAY = 86_400_000
@@ -138,6 +142,7 @@ export class ChannelActor {
     this.env.sql.transaction(() => {
       this.env.sql.exec(`DELETE FROM messages`)
       this.env.sql.exec(`DELETE FROM reactions`)
+      this.env.sql.exec(`DELETE FROM changes`)
       this.env.sql.exec(`UPDATE files SET deleted = 1`)
       this.setMeta('destroyed', 1)
     })
@@ -265,6 +270,37 @@ export class ChannelActor {
     return page
   }
 
+  private changed(seq: number): void {
+    const n = Number(this.meta('last_change') ?? 0) + 1
+    this.env.sql.exec(`INSERT OR REPLACE INTO changes (seq, n) VALUES (?, ?)`, seq, n)
+    this.setMeta('last_change', n)
+  }
+
+  /** Edits and deletions after a cursor. Without one, only where to start from now on. */
+  changes(input: Caller & { after?: number | undefined }): ChangesPage {
+    this.access(input)
+    const newest = Number(this.meta('last_change') ?? 0)
+    const rows =
+      input.after === undefined
+        ? []
+        : this.env.sql.exec(
+            `SELECT seq, n FROM changes WHERE n > ? ORDER BY n LIMIT ?`,
+            input.after,
+            LIMITS.messagesPerPage,
+          )
+    const last = rows[rows.length - 1]
+    const cursor = last ? asNumber(last.n) : newest
+    return {
+      changes: rows.map((r) => {
+        const seq = asNumber(r.seq)
+        return { seq, message: this.message(seq) }
+      }),
+      cursor,
+      lastSeq: this.lastSeq(),
+      more: cursor < newest,
+    }
+  }
+
   /** The author replaces the ciphertext with a new revision, encrypted with the current key. */
   async edit(input: Caller & { seq: number; keyIndex: number; data: string }): Promise<void> {
     this.access(input)
@@ -274,14 +310,17 @@ export class ChannelActor {
     )
     if (!row) fail(ErrorCode.notFound)
     if (asString(row.member_id) !== input.memberId) fail(ErrorCode.forbidden)
-    this.env.sql.exec(
-      `UPDATE messages SET data = ?, key_index = ?, mdid = ?, edited_at = ? WHERE seq = ?`,
-      fromBase64Url(input.data),
-      input.keyIndex,
-      input.mdid,
-      this.env.clock.now(),
-      input.seq,
-    )
+    this.env.sql.transaction(() => {
+      this.env.sql.exec(
+        `UPDATE messages SET data = ?, key_index = ?, mdid = ?, edited_at = ? WHERE seq = ?`,
+        fromBase64Url(input.data),
+        input.keyIndex,
+        input.mdid,
+        this.env.clock.now(),
+        input.seq,
+      )
+      this.changed(input.seq)
+    })
     const message = this.message(input.seq)!
     await this.emit({ v: 2, type: 'message_updated', channelId: this.channelId(), message })
   }
@@ -296,6 +335,7 @@ export class ChannelActor {
     this.env.sql.transaction(() => {
       this.env.sql.exec(`DELETE FROM messages WHERE seq = ?`, input.seq)
       this.env.sql.exec(`DELETE FROM reactions WHERE seq = ?`, input.seq)
+      this.changed(input.seq)
       this.env.sql.exec(`UPDATE files SET deleted = 1 WHERE seq = ?`, input.seq)
     })
     this.purgeSoon()

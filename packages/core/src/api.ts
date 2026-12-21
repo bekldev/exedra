@@ -795,6 +795,11 @@ export function createApi(deps: ApiDeps) {
     return json({ ok: true })
   })
 
+  route('GET', '/s/:id/c/:id/changes', 'member', async (c) => {
+    const ch = await channel(c)
+    return json(await ch.actor.changes({ ...ch.caller, after: optionalInt(c.url, 'after') }))
+  })
+
   route('PUT', '/s/:id/c/:id/messages/:seq/reaction', 'member', async (c) => {
     const reaction = await c.body(ReactRequest)
     const ch = await channel(c, reaction.keyIndex)

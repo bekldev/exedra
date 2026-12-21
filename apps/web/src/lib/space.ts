@@ -12,6 +12,7 @@ import {
   type MailboxItem,
   type MemberRegistration,
   type MemberToken,
+  type ChangesPage,
   type MessagesPage,
   type MlsStatus,
   type Role,
@@ -86,6 +87,7 @@ import {
 } from '@exedra/crypto'
 import { isApiError, memberRequest, spaceRequest } from './api.ts'
 import type { PushKeys } from './push.ts'
+import type { IndexSource } from './search.ts'
 import type { PreparedFile } from './attachments.ts'
 import type { SecureStore } from './db.ts'
 import type { Keyring } from './keyring.ts'
@@ -119,6 +121,8 @@ export interface SpaceHost {
   removed(spaceId: string): void
   epochChanged(spaceId: string): void
   mailbox(spaceId: string): void
+  /** Messages or channels changed, which matters to a search index on this device. */
+  changed(spaceId: string, channelId?: string): void
 }
 
 interface LocalGroup {
@@ -211,6 +215,8 @@ export class SpaceClient {
   /** Changes to messages apply in the order in which they arrive. */
   private readonly changes = new Queue()
   private readonly loadingQuotes = new Set<string>()
+  /** Device certificates that were checked already, with everything they depend on. */
+  private readonly certified = new Map<string, boolean>()
   private deviceCache: DeviceKeys | null = null
   private pendingSync: Promise<void> | null = null
   private stopped = false
@@ -860,15 +866,29 @@ export class SpaceClient {
     const device = member?.devices.find((d) => d.mdid === m.mdid)
     if (!member || !device) return false
     const memberKey = this.item.ledger[m.memberId] ?? member.signingKey
-    const certified = verifyDeviceCert(
-      memberKey,
-      this.spaceId,
-      m.memberId,
-      m.mdid,
-      device.signatureKey,
-      device.cert,
-    )
+    const checked = [memberKey, m.memberId, m.mdid, device.signatureKey, device.cert].join(' ')
+    let certified = this.certified.get(checked)
+    if (certified === undefined) {
+      certified = verifyDeviceCert(
+        memberKey,
+        this.spaceId,
+        m.memberId,
+        m.mdid,
+        device.signatureKey,
+        device.cert,
+      )
+      this.certified.set(checked, certified)
+    }
     return certified && verify(device.signatureKey)
+  }
+
+  private openMessage(keys: string[], channelId: string, m: StoredMessage) {
+    const { keyIndex, memberId, mdid, msgId } = m
+    return decryptMessage(
+      keys,
+      { spaceId: this.spaceId, channelId, keyIndex, memberId, mdid, msgId },
+      m.data,
+    )
   }
 
   private async decrypt(channelId: string, m: StoredMessage): Promise<ChatMessage> {
@@ -894,18 +914,7 @@ export class SpaceClient {
     }
     this.pendingRaw.delete(key)
     try {
-      const opened = await decryptMessage(
-        keys,
-        {
-          spaceId: this.spaceId,
-          channelId,
-          keyIndex: m.keyIndex,
-          memberId: m.memberId,
-          mdid: m.mdid,
-          msgId: m.msgId,
-        },
-        m.data,
-      )
+      const opened = await this.openMessage(keys, channelId, m)
       const reactions: Reaction[] = []
       for (const r of m.reactions) {
         const reaction = await this.openReaction(channelId, m, r)
@@ -1032,8 +1041,17 @@ export class SpaceClient {
     }))
   }
 
+  private setHistory(channelId: string, messages: ChatMessage[], detached: boolean): void {
+    store.set((s) => ({
+      messages: { ...s.messages, [channelId]: messages },
+      detached: { ...s.detached, [channelId]: detached },
+    }))
+  }
+
   /** Loads the newest page of a channel, replacing what the app showed before. */
   async loadLatest(channelId: string): Promise<void> {
+    // From here on, new messages are added again.
+    if (store.get().detached[channelId]) this.setHistory(channelId, [], false)
     const page = await this.call<MessagesPage>('GET', `/c/${channelId}/messages?limit=${PAGE_SIZE}`)
     const list: ChatMessage[] = []
     for (const m of page.messages) list.push(await this.decrypt(channelId, m))
@@ -1048,12 +1066,99 @@ export class SpaceClient {
     })
   }
 
-  async loadOlder(channelId: string, limit = PAGE_SIZE): Promise<void> {
+  /**
+   * Makes sure that a message is loaded, together with those around it. If the history between
+   * it and the loaded part is missing, the surroundings replace that part. Resolves to false if
+   * the message does not exist any more.
+   */
+  async loadAround(channelId: string, seq: number): Promise<boolean> {
+    const loaded = () => store.get().messages[channelId] ?? []
+    if (loaded().some((m) => m.seq === seq)) return true
+    const found = await this.changes.run(async () => {
+      const before = seq + 1 + PAGE_SIZE / 2
+      const page = await this.call<MessagesPage>(
+        'GET',
+        `/c/${channelId}/messages?before=${before}&limit=${PAGE_SIZE}`,
+      )
+      if (!page.messages.some((m) => m.seq === seq)) return false
+      const around: ChatMessage[] = []
+      for (const m of page.messages) around.push(await this.decrypt(channelId, m))
+      const last = around[around.length - 1]!.seq
+      const current = loaded()
+      const first = current[0]?.seq
+      if (first !== undefined && around[0]!.seq < first && last >= first - 1) {
+        this.setHistory(
+          channelId,
+          [...around.filter((m) => m.seq < first), ...current],
+          store.get().detached[channelId] ?? false,
+        )
+      } else {
+        this.setHistory(channelId, around, last < page.lastSeq)
+      }
+      store.set((s) => ({ more: { ...s.more, [channelId]: page.more } }))
+      return true
+    })
+    if (!found && loaded().length === 0) await this.loadLatest(channelId)
+    return found
+  }
+
+  /** Continues a part of the history that ends before the newest message. */
+  loadNewer(channelId: string): Promise<void> {
+    // New messages wait until this is done, or one that arrives right now would get lost.
+    return this.changes.run(async () => {
+      const current = store.get().messages[channelId] ?? []
+      const last = current[current.length - 1]?.seq ?? 0
+      const page = await this.call<MessagesPage>(
+        'GET',
+        `/c/${channelId}/messages?after=${last}&limit=${PAGE_SIZE}`,
+      )
+      const newer: ChatMessage[] = []
+      for (const m of page.messages) newer.push(await this.decrypt(channelId, m))
+      const complete = page.messages.length < PAGE_SIZE
+      this.setHistory(channelId, sortMessages([...current, ...newer]), !complete)
+    })
+  }
+
+  // ---------- Search ----------
+
+  /** What a search index on this device needs from the server. */
+  indexSource(channelId: string): IndexSource {
+    return {
+      changes: (after) =>
+        this.call<ChangesPage>(
+          'GET',
+          `/c/${channelId}/changes${after === undefined ? '' : `?after=${after}`}`,
+        ),
+      page: ({ before, after }) =>
+        this.call<MessagesPage>(
+          'GET',
+          `/c/${channelId}/messages?${after === undefined ? `before=${before}` : `after=${after}`}&limit=${LIMITS.messagesPerPage}`,
+        ),
+      open: async (m) => {
+        const keys = this.keys
+        if (m.keyIndex >= keys.length) throw new NotReadyError()
+        const opened = await this.openMessage(keys, channelId, m).catch(() => null)
+        if (!opened) return null
+        const { body, mentions, files } = opened.content
+        return {
+          seq: m.seq,
+          memberId: m.memberId,
+          ts: m.ts,
+          body,
+          ...(mentions ? { mentions } : {}),
+          ...(files ? { files: files.map((f) => f.name) } : {}),
+          ...(this.verifyAuthor(m, opened.verify) ? {} : { unverified: true as const }),
+        }
+      },
+    }
+  }
+
+  async loadOlder(channelId: string): Promise<void> {
     const first = store.get().messages[channelId]?.[0]
     if (!first) return this.loadLatest(channelId)
     const page = await this.call<MessagesPage>(
       'GET',
-      `/c/${channelId}/messages?before=${first.seq}&limit=${limit}`,
+      `/c/${channelId}/messages?before=${first.seq}&limit=${PAGE_SIZE}`,
     )
     const older: ChatMessage[] = []
     for (const m of page.messages) older.push(await this.decrypt(channelId, m))
@@ -1149,6 +1254,7 @@ export class SpaceClient {
           data,
           ...(fileIds.length > 0 ? { files: fileIds } : {}),
         })
+        if (store.get().detached[channelId]) return await this.loadLatest(channelId)
         this.put(channelId, {
           seq: stored.seq,
           msgId,
@@ -1322,7 +1428,8 @@ export class SpaceClient {
 
   private async onMessage(channelId: string, stored: StoredMessage): Promise<void> {
     const message = await this.decrypt(channelId, stored)
-    this.put(channelId, message)
+    // The gap to the newest message has to be loaded first.
+    if (!store.get().detached[channelId]) this.put(channelId, message)
     const me = this.item.memberId
     if (stored.memberId === me || this.host.activeChannel() === channelId) return
     const answered = message.reply && this.shown(channelId, message.reply.seq)
@@ -1339,12 +1446,14 @@ export class SpaceClient {
     switch (event.type) {
       case 'message':
         await this.changes.run(() => this.onMessage(event.channelId, event.message))
+        this.host.changed(this.spaceId, event.channelId)
         break
       case 'message_updated':
         await this.changes.run(async () => {
           const message = await this.decrypt(event.channelId, event.message)
           this.update(event.channelId, message.seq, () => message)
         })
+        this.host.changed(this.spaceId, event.channelId)
         break
       case 'reaction':
         await this.changes.run(() =>
@@ -1353,9 +1462,11 @@ export class SpaceClient {
         break
       case 'message_deleted':
         await this.changes.run(async () => this.drop(event.channelId, event.seq))
+        this.host.changed(this.spaceId, event.channelId)
         break
       case 'space_changed':
         await this.refresh()
+        this.host.changed(this.spaceId)
         break
       case 'handshake':
       case 'sync':
@@ -1380,7 +1491,12 @@ export class SpaceClient {
       case 'hello': {
         // After a lost connection the open channel may have missed messages.
         const active = this.host.activeChannel()
-        if (this.connected && active && this.snapshot?.channels.some((c) => c.id === active)) {
+        if (
+          this.connected &&
+          active &&
+          !store.get().detached[active] &&
+          this.snapshot?.channels.some((c) => c.id === active)
+        ) {
           await this.loadLatest(active)
         }
         this.connected = true
