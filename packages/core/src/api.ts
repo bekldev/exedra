@@ -11,6 +11,7 @@ import {
   CreateSpaceRequest,
   DeviceLabelRequest,
   EditMessageRequest,
+  ReactRequest,
   ErrorCode,
   FILE_CHUNK_BYTES,
   Id,
@@ -791,6 +792,19 @@ export function createApi(deps: ApiDeps) {
   route('DELETE', '/s/:id/c/:id/messages/:seq', 'member', async (c) => {
     const ch = await channel(c)
     await ch.actor.deleteMessage({ ...ch.caller, seq: seqParam(c.params[2]), role: ch.role })
+    return json({ ok: true })
+  })
+
+  route('PUT', '/s/:id/c/:id/messages/:seq/reaction', 'member', async (c) => {
+    const reaction = await c.body(ReactRequest)
+    const ch = await channel(c, reaction.keyIndex)
+    await ch.actor.react({ ...ch.caller, seq: seqParam(c.params[2]), reaction })
+    return json({ ok: true })
+  })
+
+  route('DELETE', '/s/:id/c/:id/messages/:seq/reaction', 'member', async (c) => {
+    const ch = await channel(c)
+    await ch.actor.react({ ...ch.caller, seq: seqParam(c.params[2]), reaction: null })
     return json({ ok: true })
   })
 

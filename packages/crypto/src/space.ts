@@ -2,9 +2,11 @@ import {
   type InvitePreviewContent,
   type MessageContent,
   type Profile,
+  type ReactionContent,
   InvitePreviewContent as InvitePreviewSchema,
   MessageContent as MessageContentSchema,
   Profile as ProfileSchema,
+  ReactionContent as ReactionContentSchema,
   bytesEqual,
   decodeJson,
   encodeJson,
@@ -166,11 +168,19 @@ export async function encryptMessage(
   content: MessageContent,
   sign: Signer,
 ): Promise<string> {
-  const aad = messageAad(c)
   const json = JSON.stringify(MessageContentSchema.parse(content))
-  const sig = await sign(context('exedra msg sig v2', aad, json))
-  const envelope = encodeJson({ c: json, s: toBase64Url(sig) })
-  return toBase64Url(await seal(messageKey(keys, c), aad, envelope))
+  return sealSigned(messageKey(keys, c), messageAad(c), 'exedra msg sig v2', json, sign)
+}
+
+async function sealSigned(
+  key: Uint8Array,
+  aad: Uint8Array,
+  label: string,
+  json: string,
+  sign: Signer,
+): Promise<string> {
+  const sig = await sign(context(label, aad, json))
+  return toBase64Url(await seal(key, aad, encodeJson({ c: json, s: toBase64Url(sig) })))
 }
 
 export interface OpenedMessage {
@@ -191,6 +201,49 @@ export async function decryptMessage(
     content,
     verify: (deviceKey) =>
       verifySignature(deviceKey, context('exedra msg sig v2', aad, envelope.c), envelope.s),
+  }
+}
+
+const REACTION_BLOCK = 512
+
+function reactionAad(c: MessageContext): Uint8Array {
+  const { spaceId, channelId, keyIndex, memberId, mdid, msgId } = c
+  return context('exedra reaction v2', spaceId, channelId, keyIndex, memberId, mdid, msgId)
+}
+
+function reactionKey(keys: string[], c: MessageContext): Uint8Array {
+  const secret = concat([spaceKey(keys, c.keyIndex), utf8(c.msgId)])
+  return derive(secret, 'exedra space v2 reaction')
+}
+
+/**
+ * Encrypts what a member reacted to a message with. The context names the message and the member
+ * who reacts. Padding hides which emojis and usually also how many.
+ */
+export async function sealReaction(
+  keys: string[],
+  c: MessageContext,
+  content: ReactionContent,
+  sign: Signer,
+): Promise<string> {
+  const json = JSON.stringify(ReactionContentSchema.parse(content))
+  // The envelope holds this text as a JSON string, in which every quote takes one more byte.
+  const size = utf8(JSON.stringify(json)).length
+  const padded = json + ' '.repeat(Math.ceil(size / REACTION_BLOCK) * REACTION_BLOCK - size)
+  return sealSigned(reactionKey(keys, c), reactionAad(c), 'exedra reaction sig v2', padded, sign)
+}
+
+export async function openReaction(
+  keys: string[],
+  c: MessageContext,
+  data: string,
+): Promise<{ content: ReactionContent; verify: OpenedMessage['verify'] }> {
+  const aad = reactionAad(c)
+  const envelope = parseEnvelope(await open(reactionKey(keys, c), aad, fromBase64Url(data)))
+  return {
+    content: ReactionContentSchema.parse(JSON.parse(envelope.c)),
+    verify: (deviceKey) =>
+      verifySignature(deviceKey, context('exedra reaction sig v2', aad, envelope.c), envelope.s),
   }
 }
 

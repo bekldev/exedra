@@ -3,23 +3,49 @@ import {
   type DragEvent,
   type FormEvent,
   type KeyboardEvent,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from 'react'
-import { Bell, BellOff, Check, Menu, Paperclip, ShieldAlert, UserPlus, Users } from 'lucide-react'
+import {
+  Bell,
+  BellOff,
+  Check,
+  CornerUpLeft,
+  Menu,
+  Paperclip,
+  ShieldAlert,
+  SmilePlus,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react'
 import { LIMITS, MAX_TEXT_LENGTH } from '@exedra/protocol'
 import { Attachments, ChosenFiles } from '../components/Attachments.tsx'
 import { Avatar } from '../components/Avatar.tsx'
+import { MentionList, optionId } from '../components/MentionList.tsx'
 import { MessageText } from '../components/MessageText.tsx'
+import { Quote, excerpt, useQuoted } from '../components/Quote.tsx'
+import { EmojiPicker, Reactions } from '../components/Reactions.tsx'
 import { type MessageKey, formatBytes, formatDay, formatTime, t } from '../i18n/index.ts'
 import { FileError } from '../lib/attachments.ts'
 import { inCodeBlock, toggleMarker } from '../lib/format.ts'
+import {
+  type MentionTarget,
+  decodeMentions,
+  encodeMentions,
+  mentionQuery,
+  mentionTargets,
+  suggestMentions,
+} from '../lib/mentions.ts'
 import { dmPeer, errorKey, useDmName, useEngine, useNames, useVerified } from '../lib/hooks.ts'
 import {
   type ChannelView as ChannelInfo,
   type ChatMessage,
+  type MessageDraft,
+  type MessageRef,
   type SpaceView,
   store,
   useApp,
@@ -28,29 +54,51 @@ import { InviteDialog, SafetyCodeDialog } from './Dialogs.tsx'
 import { MemberPanel } from './MemberPanel.tsx'
 
 const EMPTY: ChatMessage[] = []
+/** How far a click on a quote may reach back: pages of the largest size. */
+const JUMP_PAGES = 10
+
+const elementId = (channelId: string, seq: number) => `msg-${channelId}-${seq}`
 
 function MessageItem({
   message,
   spaceId,
   channelId,
-  own,
+  me,
   canDelete,
-  name,
+  nameOf,
+  onReply,
+  onReact,
+  onToggleReaction,
+  onOpenQuote,
   onEdit,
   onDelete,
 }: {
   message: ChatMessage
   spaceId: string
   channelId: string
-  own: boolean
+  /** The person's own member id. */
+  me: string
   canDelete: boolean
-  name: string
+  nameOf: (memberId: string) => string
+  onReply: () => void
+  onReact: () => void
+  onToggleReaction: (emoji: string) => void
+  onOpenQuote: (reply: MessageRef) => void
   onEdit: () => void
   onDelete: () => void
 }) {
   const readable = !message.undecryptable && !message.pending
+  const own = message.memberId === me
+  const name = nameOf(message.memberId)
+  const original = useQuoted(spaceId, channelId, message.reply)
+  const forMe = !own && (message.mentions.includes(me) || original?.memberId === me)
   return (
-    <article className={`msg${own ? ' own' : ''}`} aria-label={t('message.from', { name })}>
+    <article
+      id={elementId(channelId, message.seq)}
+      tabIndex={-1}
+      className={`msg${own ? ' own' : ''}${forMe ? ' for-me' : ''}`}
+      aria-label={t('message.from', { name })}
+    >
       <Avatar name={name} self={own} />
       <div className="msg-body">
         <div className="msg-meta">
@@ -63,20 +111,44 @@ function MessageItem({
               {t('message.unverified')}
             </span>
           ) : null}
-          {(own && readable) || canDelete ? (
+          {readable || canDelete ? (
             <span className="msg-actions">
+              {readable ? (
+                <>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={t('message.react')}
+                    title={t('message.react')}
+                    onClick={onReact}
+                  >
+                    <SmilePlus size={16} strokeWidth={1.5} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label={t('message.reply')}
+                    title={t('message.reply')}
+                    onClick={onReply}
+                  >
+                    <CornerUpLeft size={16} strokeWidth={1.5} aria-hidden="true" />
+                  </button>
+                </>
+              ) : null}
               {own && readable ? (
                 <button type="button" className="btn btn-ghost btn-small" onClick={onEdit}>
                   {t('message.edit')}
                 </button>
               ) : null}
-              <button
-                type="button"
-                className="btn btn-ghost btn-small error-text"
-                onClick={onDelete}
-              >
-                {t('message.delete')}
-              </button>
+              {canDelete ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-small error-text"
+                  onClick={onDelete}
+                >
+                  {t('message.delete')}
+                </button>
+              ) : null}
             </span>
           ) : null}
         </div>
@@ -86,10 +158,30 @@ function MessageItem({
           <p className="msg-text undecryptable">{t('message.undecryptable')}</p>
         ) : (
           <>
-            {message.body ? <MessageText body={message.body} /> : null}
+            {message.reply ? (
+              <Quote
+                original={original}
+                nameOf={nameOf}
+                onOpen={() => message.reply && onOpenQuote(message.reply)}
+              />
+            ) : null}
+            {message.body ? (
+              <MessageText
+                body={message.body}
+                mentions={message.mentions}
+                me={me}
+                nameOf={nameOf}
+              />
+            ) : null}
             {message.files.length > 0 ? (
               <Attachments spaceId={spaceId} channelId={channelId} files={message.files} />
             ) : null}
+            <Reactions
+              reactions={message.reactions}
+              me={me}
+              nameOf={nameOf}
+              onToggle={onToggleReaction}
+            />
           </>
         )}
       </div>
@@ -118,6 +210,13 @@ export function ChannelView({
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [draft, setDraft] = useState('')
   const [editing, setEditing] = useState<ChatMessage | null>(null)
+  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null)
+  /** The message the emoji picker is open for. */
+  const [reactTo, setReactTo] = useState<number | null>(null)
+  const [caret, setCaret] = useState(0)
+  /** Where the mention starts whose suggestions were closed with Escape. */
+  const [dismissed, setDismissed] = useState<number | null>(null)
+  const [choice, setChoice] = useState(0)
   const [error, setErrorText] = useState<string | null>(null)
   const [files, setFiles] = useState<File[]>([])
   /** Share of the files that is already sent, while a message with files is on its way. */
@@ -129,6 +228,9 @@ export function ChannelView({
   const [inviteOpen, setInviteOpen] = useState(false)
   const [safetyOpen, setSafetyOpen] = useState(false)
   const timeline = useRef<HTMLDivElement>(null)
+  const atEnd = useRef(true)
+  /** On the way to an answered message, whose history may still have to load. */
+  const jumping = useRef(false)
   const input = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
   const sending = useRef<AbortController | null>(null)
@@ -145,12 +247,52 @@ export function ChannelView({
   const canManage = space.myRole === 'owner' || space.myRole === 'admin'
   const ready = status === 'ready'
   const muted = space.muted.includes('') || space.muted.includes(channelId)
+  const me = space.myMemberId
+  const targets = mentionTargets(space.members)
+  const typed = mentionQuery(draft, caret)
+  const suggestions =
+    typed && typed.start !== dismissed
+      ? suggestMentions(
+          typed.query,
+          targets.filter(
+            ({ memberId }) =>
+              memberId !== me && !space.members.find((m) => m.memberId === memberId)?.left,
+          ),
+        )
+      : []
+  const chosen = Math.min(choice, suggestions.length - 1)
+  const listId = `mentions-${channelId}`
+  const reacting = messages.find((m) => m.seq === reactTo)
   const newest = messages.length ? messages[messages.length - 1]!.seq : 0
 
   useLayoutEffect(() => {
     const el = timeline.current
     if (el) el.scrollTop = el.scrollHeight
   }, [newest])
+
+  // Whoever reads the newest messages keeps seeing them when a reaction or the composer grows.
+  useEffect(() => {
+    const el = timeline.current
+    if (!el) return
+    const measure = () => `${el.scrollHeight}:${el.clientHeight}`
+    let size = measure()
+    const onScroll = () => {
+      // Browsers also move the content when its size changes; that is not the person scrolling.
+      if (jumping.current || measure() !== size) return
+      atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+    }
+    const observer = new ResizeObserver(() => {
+      size = measure()
+      if (atEnd.current && !jumping.current) el.scrollTop = el.scrollHeight
+    })
+    observer.observe(el)
+    if (el.firstElementChild) observer.observe(el.firstElementChild)
+    el.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      observer.disconnect()
+      el.removeEventListener('scroll', onScroll)
+    }
+  }, [])
 
   const loadOlder = async () => {
     const el = timeline.current
@@ -179,6 +321,8 @@ export function ChannelView({
     }
   }, [])
 
+  const closePicker = useCallback(() => setReactTo(null), [])
+
   const canAttach = ready && !editing && progress === null
 
   const addFiles = (chosen: Iterable<File>) => {
@@ -206,14 +350,69 @@ export function ChannelView({
 
   const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes('Files')
 
-  const sendFiles = async (body: string) => {
+  /** Replaces a part of the draft. Unlike setting the value, this keeps the undo history. */
+  const replaceText = (el: HTMLTextAreaElement, start: number, end: number, insert: string) => {
+    el.focus()
+    el.setSelectionRange(start, end)
+    if (insert) document.execCommand('insertText', false, insert)
+    else document.execCommand('delete')
+  }
+
+  const insertMention = ({ label }: MentionTarget) => {
+    if (typed && input.current) replaceText(input.current, typed.start, caret, `@${label} `)
+  }
+
+  const stopEditing = () => {
+    setEditing(null)
+    setDraft('')
+  }
+
+  const toggleReaction = async (message: ChatMessage, emoji: string) => {
+    setReactTo(null)
+    setError(null)
+    try {
+      await engine.toggleReaction(spaceId, channelId, message, emoji)
+    } catch (err) {
+      setError(errorKey(err))
+    }
+  }
+
+  /** Scrolls to an answered message and loads the history up to it if necessary. */
+  const openQuote = async ({ seq }: MessageRef) => {
+    if (jumping.current) return
+    jumping.current = true
+    setError(null)
+    try {
+      for (let page = 0; page < JUMP_PAGES; page++) {
+        const state = store.get()
+        if ((state.messages[channelId]?.[0]?.seq ?? 0) <= seq || !state.more[channelId]) break
+        await engine.loadOlder(spaceId, channelId, LIMITS.messagesPerPage)
+      }
+    } catch (err) {
+      jumping.current = false
+      setError(errorKey(err))
+      return
+    }
+    requestAnimationFrame(() => {
+      jumping.current = false
+      if (!shown.current) return
+      const el = document.getElementById(elementId(channelId, seq))
+      if (!el) return setError('reply.tooFar')
+      atEnd.current = false
+      el.scrollIntoView({ block: 'center' })
+      el.focus({ preventScroll: true })
+    })
+  }
+
+  const sendFiles = async (text: MessageDraft) => {
     const abort = new AbortController()
     sending.current = abort
     setProgress(0)
     try {
-      await engine.sendMessage(spaceId, channelId, body, files, setProgress, abort.signal)
+      await engine.sendMessage(spaceId, channelId, text, files, setProgress, abort.signal)
       setDraft('')
       setFiles([])
+      setReplyTo(null)
     } catch (err) {
       if (abort.signal.aborted) return
       if (!shown.current) store.set({ notice: 'notice.sendFailed' })
@@ -242,18 +441,22 @@ export function ChannelView({
 
   const submit = async (e?: FormEvent) => {
     e?.preventDefault()
-    const body = draft.trim()
+    const { body, mentions } = encodeMentions(draft.trim(), targets)
     if (progress !== null || (!body && files.length === 0 && !editing?.files.length)) return
     setError(null)
-    if (files.length > 0 && !editing) return sendFiles(body)
+    const reply = editing ? editing.reply : replyTo && { seq: replyTo.seq, msgId: replyTo.msgId }
+    const text: MessageDraft = { body, reply, mentions }
+    if (files.length > 0 && !editing) return sendFiles(text)
     const before = draft
     setDraft('')
     try {
       if (editing) {
-        await engine.editText(spaceId, channelId, editing, body)
+        await engine.editText(spaceId, channelId, editing, text)
         setEditing(null)
       } else {
-        await engine.sendMessage(spaceId, channelId, body)
+        await engine.sendMessage(spaceId, channelId, text)
+        // Another answer may have been started in the meantime.
+        setReplyTo((current) => (current === replyTo ? null : current))
       }
     } catch (err) {
       setDraft(before)
@@ -277,6 +480,23 @@ export function ChannelView({
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     const el = e.currentTarget
     const key = e.key.toLowerCase()
+    if (suggestions.length > 0 && !e.nativeEvent.isComposing) {
+      const step = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0
+      if (step !== 0) {
+        e.preventDefault()
+        setChoice((chosen + step + suggestions.length) % suggestions.length)
+        return
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
+        e.preventDefault()
+        insertMention(suggestions[chosen]!)
+        return
+      }
+      if (e.key === 'Escape') {
+        setDismissed(typed?.start ?? null)
+        return
+      }
+    }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (key === 'b' || key === 'i')) {
       e.preventDefault()
       if (el.readOnly) return
@@ -289,19 +509,16 @@ export function ChannelView({
       if (el.value.length - (change.end - change.start) + change.insert.length > MAX_TEXT_LENGTH) {
         return
       }
-      el.setSelectionRange(change.start, change.end)
-      // Unlike setting the value, this keeps the browser's undo history.
-      if (change.insert) document.execCommand('insertText', false, change.insert)
-      else document.execCommand('delete')
+      replaceText(el, change.start, change.end, change.insert)
       el.setSelectionRange(...change.select)
     } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       // Inside an open code block, Enter starts a new line.
       if (inCodeBlock(el.value.slice(0, el.selectionStart))) return
       e.preventDefault()
       void submit()
-    } else if (e.key === 'Escape' && editing) {
-      setEditing(null)
-      setDraft('')
+    } else if (e.key === 'Escape') {
+      if (editing) stopEditing()
+      else setReplyTo(null)
     }
   }
 
@@ -443,12 +660,27 @@ export function ChannelView({
                         message={m}
                         spaceId={spaceId}
                         channelId={channelId}
-                        own={m.memberId === space.myMemberId}
-                        canDelete={m.memberId === space.myMemberId || canManage}
-                        name={names(m.memberId)}
+                        me={me}
+                        canDelete={m.memberId === me || canManage}
+                        nameOf={names}
+                        onReply={() => {
+                          if (editing) stopEditing()
+                          setReplyTo(m)
+                          input.current?.focus()
+                        }}
+                        onReact={() => setReactTo(m.seq)}
+                        onToggleReaction={(emoji) => void toggleReaction(m, emoji)}
+                        onOpenQuote={(reply) => void openQuote(reply)}
                         onEdit={() => {
                           setEditing(m)
-                          setDraft(m.body)
+                          setReplyTo(null)
+                          setDraft(
+                            decodeMentions(
+                              m.body,
+                              m.mentions,
+                              (id) => targets.find((x) => x.memberId === id)?.label ?? names(id),
+                            ),
+                          )
                           setFiles([])
                           input.current?.focus()
                         }}
@@ -465,6 +697,32 @@ export function ChannelView({
             </div>
           </div>
           <div className="composer-wrap">
+            {replyTo ? (
+              <div className="replying">
+                <span className="quote-name">
+                  {t('reply.to', { name: names(replyTo.memberId) })}
+                </span>
+                <span className="quote-text">{excerpt(replyTo, names)}</span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={t('reply.cancel')}
+                  title={t('reply.cancel')}
+                  disabled={progress !== null}
+                  onClick={() => setReplyTo(null)}
+                >
+                  <X size={16} strokeWidth={1.5} aria-hidden="true" />
+                </button>
+              </div>
+            ) : null}
+            {suggestions.length > 0 ? (
+              <MentionList
+                id={listId}
+                people={suggestions}
+                chosen={chosen}
+                onPick={insertMention}
+              />
+            ) : null}
             {files.length > 0 ? (
               <ChosenFiles
                 files={files}
@@ -505,8 +763,19 @@ export function ChannelView({
                 placeholder={ready ? t('composer.placeholder', { target }) : t('channel.waiting')}
                 disabled={!ready}
                 readOnly={progress !== null}
+                aria-autocomplete="list"
+                aria-controls={suggestions.length > 0 ? listId : undefined}
+                aria-activedescendant={
+                  suggestions.length > 0 ? optionId(listId, chosen) : undefined
+                }
                 onPaste={onPaste}
-                onChange={(e) => setDraft(e.target.value)}
+                onChange={(e) => {
+                  setDraft(e.target.value)
+                  setCaret(e.target.selectionStart)
+                  setChoice(0)
+                  if (!mentionQuery(e.target.value, e.target.selectionStart)) setDismissed(null)
+                }}
+                onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
                 onKeyDown={onKeyDown}
               />
               <button
@@ -524,14 +793,7 @@ export function ChannelView({
             {editing ? (
               <p className="composer-note">
                 {t('composer.editing')}{' '}
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-small"
-                  onClick={() => {
-                    setEditing(null)
-                    setDraft('')
-                  }}
-                >
+                <button type="button" className="btn btn-ghost btn-small" onClick={stopEditing}>
                   {t('common.cancel')}
                 </button>
               </p>
@@ -565,6 +827,13 @@ export function ChannelView({
           <MemberPanel space={guild} onClose={() => setShowMembers(false)} />
         ) : null}
       </div>
+      {reacting ? (
+        <EmojiPicker
+          mine={reacting.reactions.find((r) => r.memberId === me)?.emojis ?? []}
+          onPick={(emoji) => void toggleReaction(reacting, emoji)}
+          onClose={closePicker}
+        />
+      ) : null}
       {inviteOpen && guild ? (
         <InviteDialog spaceId={guild.spaceId} onClose={() => setInviteOpen(false)} />
       ) : null}

@@ -7,6 +7,7 @@ import {
   type Role,
   type SpaceEvent,
   type StoredMessage,
+  type StoredReaction,
   type TrackKind,
   ErrorCode,
   LIMITS,
@@ -33,6 +34,8 @@ const SCHEMA = [
   // Without a seq, the file is an upload that no message refers to yet.
   `CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, seq INTEGER, member_id TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0)`,
   `CREATE INDEX IF NOT EXISTS files_seq ON files (seq)`,
+  // One row per member and message, whatever and however much they reacted with.
+  `CREATE TABLE IF NOT EXISTS reactions (seq INTEGER NOT NULL, member_id TEXT NOT NULL, mdid TEXT NOT NULL, key_index INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (seq, member_id))`,
 ]
 
 const DAY = 86_400_000
@@ -134,6 +137,7 @@ export class ChannelActor {
     // The list of files stays until each of them is gone.
     this.env.sql.transaction(() => {
       this.env.sql.exec(`DELETE FROM messages`)
+      this.env.sql.exec(`DELETE FROM reactions`)
       this.env.sql.exec(`UPDATE files SET deleted = 1`)
       this.setMeta('destroyed', 1)
     })
@@ -142,7 +146,7 @@ export class ChannelActor {
 
   // ---------- Messages ----------
 
-  private toMessage(row: Record<string, unknown>): StoredMessage {
+  private toMessage(row: Record<string, unknown>, reactions: StoredReaction[]): StoredMessage {
     return {
       seq: asNumber(row.seq as number),
       msgId: asString(row.msg_id as string),
@@ -152,12 +156,34 @@ export class ChannelActor {
       data: toBase64Url(asBytes(row.data as Uint8Array)),
       ts: asNumber(row.created_at as number),
       editedTs: typeof row.edited_at === 'number' ? row.edited_at : null,
+      reactions,
     }
+  }
+
+  /** The reactions to all messages between two numbers, by message. */
+  private reactions(from: number, to: number): Map<number, StoredReaction[]> {
+    const found = new Map<number, StoredReaction[]>()
+    for (const row of this.env.sql.exec(
+      `SELECT seq, member_id, mdid, key_index, data FROM reactions WHERE seq BETWEEN ? AND ? ORDER BY rowid`,
+      from,
+      to,
+    )) {
+      const seq = asNumber(row.seq)
+      const list = found.get(seq) ?? []
+      list.push({
+        memberId: asString(row.member_id),
+        mdid: asString(row.mdid),
+        keyIndex: asNumber(row.key_index),
+        data: toBase64Url(asBytes(row.data)),
+      })
+      found.set(seq, list)
+    }
+    return found
   }
 
   private message(seq: number): StoredMessage | null {
     const row = one(this.env.sql.exec(`SELECT ${COLUMNS} FROM messages WHERE seq = ?`, seq))
-    return row ? this.toMessage(row) : null
+    return row ? this.toMessage(row, this.reactions(seq, seq).get(seq) ?? []) : null
   }
 
   private async emit(event: SpaceEvent): Promise<void> {
@@ -226,8 +252,12 @@ export class ChannelActor {
         )
         .reverse()
     }
-    const messages = rows.map((r) => this.toMessage(r))
-    const first = messages[0]?.seq
+    const first = rows.length > 0 ? asNumber(rows[0]!.seq) : undefined
+    const reactions =
+      first === undefined
+        ? new Map<number, StoredReaction[]>()
+        : this.reactions(first, asNumber(rows[rows.length - 1]!.seq))
+    const messages = rows.map((r) => this.toMessage(r, reactions.get(asNumber(r.seq)) ?? []))
     const more =
       first !== undefined &&
       this.env.sql.exec(`SELECT 1 FROM messages WHERE seq < ? LIMIT 1`, first).length > 0
@@ -265,10 +295,44 @@ export class ChannelActor {
     if (!own && input.role !== 'owner' && input.role !== 'admin') fail(ErrorCode.forbidden)
     this.env.sql.transaction(() => {
       this.env.sql.exec(`DELETE FROM messages WHERE seq = ?`, input.seq)
+      this.env.sql.exec(`DELETE FROM reactions WHERE seq = ?`, input.seq)
       this.env.sql.exec(`UPDATE files SET deleted = 1 WHERE seq = ?`, input.seq)
     })
     this.purgeSoon()
     await this.emit({ v: 2, type: 'message_deleted', channelId: this.channelId(), seq: input.seq })
+  }
+
+  /** Replaces the member's reaction to a message, or removes it if there is no new one. */
+  async react(
+    input: Caller & { seq: number; reaction: { keyIndex: number; data: string } | null },
+  ): Promise<void> {
+    this.access(input)
+    if (!this.limits.take(input.memberId, this.env.clock.now())) fail(ErrorCode.rateLimited)
+    if (!one(this.env.sql.exec(`SELECT 1 FROM messages WHERE seq = ?`, input.seq))) {
+      fail(ErrorCode.notFound)
+    }
+    const { memberId, mdid, seq } = input
+    if (input.reaction) {
+      // An update keeps the row, so the order of the reactions stays the same.
+      this.env.sql.exec(
+        `INSERT INTO reactions (seq, member_id, mdid, key_index, data) VALUES (?, ?, ?, ?, ?) ON CONFLICT (seq, member_id) DO UPDATE SET mdid = excluded.mdid, key_index = excluded.key_index, data = excluded.data`,
+        seq,
+        memberId,
+        mdid,
+        input.reaction.keyIndex,
+        fromBase64Url(input.reaction.data),
+      )
+    } else {
+      this.env.sql.exec(`DELETE FROM reactions WHERE seq = ? AND member_id = ?`, seq, memberId)
+    }
+    await this.emit({
+      v: 2,
+      type: 'reaction',
+      channelId: this.channelId(),
+      seq,
+      memberId,
+      reaction: input.reaction && { memberId, mdid, ...input.reaction },
+    })
   }
 
   // ---------- Files ----------

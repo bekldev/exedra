@@ -711,6 +711,151 @@ select {
     display: block;
   }
 }
+.msg:focus {
+  outline: 2px solid var(--ex-primary);
+  outline-offset: 2px;
+}
+.msg.for-me {
+  padding-left: var(--ex-space-sm);
+  margin-left: calc(-1 * var(--ex-space-sm) - 3px);
+  border-left: 3px solid var(--ex-primary);
+  border-radius: 0;
+}
+.mention {
+  padding: 1px 4px;
+  border-radius: var(--ex-radius-sm);
+  background: var(--ex-surface-container-high);
+  font-weight: 600;
+}
+.mention.me {
+  background: var(--ex-primary);
+  color: var(--ex-on-primary);
+}
+.quote,
+.replying {
+  display: flex;
+  align-items: center;
+  gap: var(--ex-space-sm);
+  min-width: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ex-on-surface-variant);
+}
+.quote {
+  max-width: 100%;
+  margin: 0 0 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+button.quote {
+  cursor: pointer;
+}
+button.quote:hover {
+  color: var(--ex-on-surface);
+}
+.quote svg {
+  flex: none;
+}
+.quote-name {
+  flex: none;
+  max-width: 50%;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.replying {
+  max-width: 72ch;
+  margin: 0 auto var(--ex-space-sm);
+}
+.replying .icon-btn {
+  margin-left: auto;
+}
+.reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ex-space-xs);
+  margin: var(--ex-space-sm) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.reaction {
+  padding: 2px 8px;
+  border: 1px solid var(--ex-outline-variant);
+  border-radius: var(--ex-radius-full);
+  background: var(--ex-surface-container-lowest);
+  color: var(--ex-on-surface);
+  font-size: 13px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.reaction:hover {
+  border-color: var(--ex-outline);
+}
+.reaction[aria-pressed='true'] {
+  border-color: var(--ex-primary);
+  background: var(--ex-surface-container-high);
+  font-weight: 600;
+}
+.emoji {
+  font-family: 'Apple Color Emoji', 'Segoe UI Emoji', 'Noto Color Emoji', sans-serif;
+}
+.emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: var(--ex-space-xs);
+}
+.emoji-btn {
+  aspect-ratio: 1;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--ex-radius-default);
+  background: transparent;
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+.emoji-btn:hover {
+  background: var(--ex-surface-container);
+}
+.emoji-btn[aria-pressed='true'] {
+  border-color: var(--ex-primary);
+  background: var(--ex-surface-container-high);
+}
+.emoji-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.mention-list {
+  max-width: 72ch;
+  margin: 0 auto var(--ex-space-sm);
+  padding: var(--ex-space-xs);
+  list-style: none;
+  border: 1px solid var(--ex-outline-variant);
+  border-radius: var(--ex-radius-lg);
+  background: var(--ex-surface-container-lowest);
+}
+.mention-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--ex-space-sm);
+  padding: var(--ex-space-xs) var(--ex-space-sm);
+  border-radius: var(--ex-radius-default);
+  cursor: pointer;
+}
+.mention-list li:hover,
+.mention-list li[aria-selected='true'] {
+  background: var(--ex-surface-container-high);
+}
 .msg-text.undecryptable {
   font-style: italic;
   color: var(--ex-on-surface-variant);

@@ -47,7 +47,7 @@ import { Keyring } from './keyring.ts'
 import { NotReadyError, SpaceClient, type SpaceHost, prepareMembership } from './space.ts'
 import { PushClient, closeNotifications } from './push.ts'
 import { SocketManager } from './socket.ts'
-import { type ChatMessage, navigate, store } from './store.ts'
+import { type ChatMessage, type MessageDraft, type MessageRef, navigate, store } from './store.ts'
 import {
   type AccountSecrets,
   RECOVERY,
@@ -567,6 +567,8 @@ export class Engine implements SpaceHost {
         status: without(s.status, new Set([spaceId])),
         messages: without(s.messages, channels),
         unread: without(s.unread, channels),
+        mentioned: without(s.mentioned, channels),
+        quoted: without(s.quoted, channels),
       }
     })
     if ((route.name === 'guild' || route.name === 'dm') && route.spaceId === spaceId) {
@@ -649,7 +651,10 @@ export class Engine implements SpaceHost {
   setActiveChannel(spaceId: string | null, channelId: string | null): void {
     this.active = spaceId && channelId ? { spaceId, channelId } : null
     if (!spaceId || !channelId) return
-    store.set((s) => ({ unread: { ...s.unread, [channelId]: 0 } }))
+    store.set((s) => ({
+      unread: { ...s.unread, [channelId]: 0 },
+      mentioned: { ...s.mentioned, [channelId]: false },
+    }))
     this.clearNotifications()
     const client = this.clients.get(spaceId)
     if (client) void client.loadLatest(channelId).catch(() => undefined)
@@ -670,18 +675,18 @@ export class Engine implements SpaceHost {
   async sendMessage(
     spaceId: string,
     channelId: string,
-    body: string,
+    text: MessageDraft,
     files: File[] = [],
     onProgress: (share: number) => void = () => undefined,
     signal: AbortSignal = new AbortController().signal,
   ): Promise<void> {
     const client = this.require(spaceId)
-    if (files.length === 0) return client.send(channelId, body)
+    if (files.length === 0) return client.send(channelId, text)
     const prepared: PreparedFile[] = []
     for (const file of files) prepared.push(await prepareFile(file))
     const uploaded = await client.upload(channelId, prepared, onProgress, signal)
     try {
-      await client.send(channelId, body, uploaded)
+      await client.send(channelId, text, uploaded)
     } catch (err) {
       void client.discard(channelId, uploaded)
       throw err
@@ -698,16 +703,36 @@ export class Engine implements SpaceHost {
     return this.files.get(ref.id, ref.size, () => this.require(spaceId).download(channelId, ref))
   }
 
-  editText(spaceId: string, channelId: string, message: ChatMessage, body: string): Promise<void> {
-    return this.require(spaceId).edit(channelId, message, body)
+  editText(
+    spaceId: string,
+    channelId: string,
+    message: ChatMessage,
+    text: MessageDraft,
+  ): Promise<void> {
+    return this.require(spaceId).edit(channelId, message, text)
+  }
+
+  /** Adds an emoji to the person's reaction to a message, or takes it back. */
+  toggleReaction(
+    spaceId: string,
+    channelId: string,
+    message: ChatMessage,
+    emoji: string,
+  ): Promise<void> {
+    return this.require(spaceId).toggleReaction(channelId, message, emoji)
+  }
+
+  /** Loads a message that another one answers and that is older than the loaded history. */
+  loadQuoted(spaceId: string, channelId: string, reply: MessageRef): Promise<void> {
+    return this.require(spaceId).loadQuoted(channelId, reply)
   }
 
   deleteMessage(spaceId: string, channelId: string, message: ChatMessage): Promise<void> {
     return this.require(spaceId).deleteMessage(channelId, message)
   }
 
-  loadOlder(spaceId: string, channelId: string): Promise<void> {
-    return this.require(spaceId).loadOlder(channelId)
+  loadOlder(spaceId: string, channelId: string, limit?: number): Promise<void> {
+    return this.require(spaceId).loadOlder(channelId, limit)
   }
 
   // ---------- Creating and joining ----------

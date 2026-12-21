@@ -20,6 +20,7 @@ import {
   type SpaceMember,
   type SpaceSnapshot,
   type StoredMessage,
+  type StoredReaction,
   type SyncResponse,
   type WelcomeItem,
   decodeJson,
@@ -66,6 +67,7 @@ import {
   openInviteKey,
   openMailbox,
   openProfile,
+  openReaction,
   openSpaceName,
   processIncoming,
   randomKey,
@@ -74,6 +76,7 @@ import {
   sealInviteKey,
   sealInvitePreview,
   sealProfile,
+  sealReaction,
   sealSpaceName,
   sealedFileSize,
   signMemberKeys,
@@ -90,6 +93,9 @@ import {
   type ChannelView,
   type ChatMessage,
   type MemberView,
+  type MessageDraft,
+  type MessageRef,
+  type Reaction,
   type SpaceStatus,
   type SpaceView,
   store,
@@ -198,6 +204,13 @@ export class SpaceClient {
   private readonly keyPackages = new Map<string, StoredKeyPackage>()
   private readonly queue = new Queue()
   private readonly pendingRaw = new Map<string, { channelId: string; message: StoredMessage }>()
+  private readonly pendingReactions = new Map<
+    string,
+    { channelId: string; seq: number; reaction: StoredReaction }
+  >()
+  /** Changes to messages apply in the order in which they arrive. */
+  private readonly changes = new Queue()
+  private readonly loadingQuotes = new Set<string>()
   private deviceCache: DeviceKeys | null = null
   private pendingSync: Promise<void> | null = null
   private stopped = false
@@ -839,7 +852,10 @@ export class SpaceClient {
 
   // ---------- Messages ----------
 
-  private verifyAuthor(m: StoredMessage, verify: (key: string) => boolean): boolean {
+  private verifyAuthor(
+    m: { memberId: string; mdid: string },
+    verify: (key: string) => boolean,
+  ): boolean {
     const member = this.snapshot?.members.find((x) => x.memberId === m.memberId)
     const device = member?.devices.find((d) => d.mdid === m.mdid)
     if (!member || !device) return false
@@ -864,6 +880,9 @@ export class SpaceClient {
       ts: m.ts,
       body: '',
       files: [],
+      reply: null,
+      mentions: [],
+      reactions: [],
       rev: 0,
       edited: m.editedTs !== null,
     }
@@ -887,16 +906,108 @@ export class SpaceClient {
         },
         m.data,
       )
+      const reactions: Reaction[] = []
+      for (const r of m.reactions) {
+        const reaction = await this.openReaction(channelId, m, r)
+        if (reaction) reactions.push(reaction)
+      }
       return {
         ...base,
         body: opened.content.body,
         files: opened.content.files ?? [],
+        reply: opened.content.reply ?? null,
+        mentions: opened.content.mentions ?? [],
+        reactions,
         rev: opened.content.rev,
         unverified: !this.verifyAuthor(m, opened.verify),
       }
     } catch {
       return { ...base, undecryptable: true }
     }
+  }
+
+  /** Null if the key is still missing or the reaction is not really from this member. */
+  private async openReaction(
+    channelId: string,
+    target: { seq: number; msgId: string },
+    r: StoredReaction,
+  ): Promise<Reaction | null> {
+    const pending = `${channelId}:${target.seq}:${r.memberId}`
+    if (r.keyIndex >= this.keys.length) {
+      this.pendingReactions.set(pending, { channelId, seq: target.seq, reaction: r })
+      return null
+    }
+    this.pendingReactions.delete(pending)
+    try {
+      const { memberId, mdid, keyIndex } = r
+      const opened = await openReaction(
+        this.keys,
+        { spaceId: this.spaceId, channelId, keyIndex, memberId, mdid, msgId: target.msgId },
+        r.data,
+      )
+      if (!this.verifyAuthor(r, opened.verify)) return null
+      return { memberId, emojis: [...new Set(opened.content.emojis)] }
+    } catch {
+      return null
+    }
+  }
+
+  /** The message as the app shows it now, in the history or as a quote. */
+  private shown(channelId: string, seq: number): ChatMessage | undefined {
+    const { messages, quoted } = store.get()
+    return messages[channelId]?.find((x) => x.seq === seq) ?? quoted[channelId]?.[seq] ?? undefined
+  }
+
+  /** Changes a message where it is shown. One that is not loaded stays out of the history. */
+  private update(channelId: string, seq: number, change: (m: ChatMessage) => ChatMessage): void {
+    store.set((s) => {
+      const quote = s.quoted[channelId]?.[seq]
+      return {
+        messages: {
+          ...s.messages,
+          [channelId]: (s.messages[channelId] ?? []).map((x) => (x.seq === seq ? change(x) : x)),
+        },
+        ...(quote
+          ? {
+              quoted: {
+                ...s.quoted,
+                [channelId]: { ...s.quoted[channelId], [seq]: change(quote) },
+              },
+            }
+          : {}),
+      }
+    })
+  }
+
+  private setReaction(
+    channelId: string,
+    seq: number,
+    memberId: string,
+    reaction: Reaction | null,
+  ): void {
+    this.update(channelId, seq, (m) => {
+      const known = m.reactions.some((r) => r.memberId === memberId)
+      const reactions = !reaction
+        ? m.reactions.filter((r) => r.memberId !== memberId)
+        : known
+          ? m.reactions.map((r) => (r.memberId === memberId ? reaction : r))
+          : [...m.reactions, reaction]
+      return { ...m, reactions }
+    })
+  }
+
+  private async onReaction(
+    channelId: string,
+    seq: number,
+    memberId: string,
+    r: StoredReaction | null,
+  ): Promise<void> {
+    this.pendingReactions.delete(`${channelId}:${seq}:${memberId}`)
+    const target = this.shown(channelId, seq)
+    if (!target) return
+    const reaction =
+      r && r.memberId === memberId ? await this.openReaction(channelId, target, r) : null
+    this.setReaction(channelId, seq, memberId, reaction)
   }
 
   private put(channelId: string, message: ChatMessage): void {
@@ -909,11 +1020,15 @@ export class SpaceClient {
 
   private drop(channelId: string, seq: number): void {
     this.pendingRaw.delete(`${channelId}:${seq}`)
+    for (const key of this.pendingReactions.keys()) {
+      if (key.startsWith(`${channelId}:${seq}:`)) this.pendingReactions.delete(key)
+    }
     store.set((s) => ({
       messages: {
         ...s.messages,
         [channelId]: (s.messages[channelId] ?? []).filter((x) => x.seq !== seq),
       },
+      quoted: { ...s.quoted, [channelId]: { ...s.quoted[channelId], [seq]: null } },
     }))
   }
 
@@ -933,12 +1048,12 @@ export class SpaceClient {
     })
   }
 
-  async loadOlder(channelId: string): Promise<void> {
+  async loadOlder(channelId: string, limit = PAGE_SIZE): Promise<void> {
     const first = store.get().messages[channelId]?.[0]
     if (!first) return this.loadLatest(channelId)
     const page = await this.call<MessagesPage>(
       'GET',
-      `/c/${channelId}/messages?before=${first.seq}&limit=${PAGE_SIZE}`,
+      `/c/${channelId}/messages?before=${first.seq}&limit=${limit}`,
     )
     const older: ChatMessage[] = []
     for (const m of page.messages) older.push(await this.decrypt(channelId, m))
@@ -955,12 +1070,40 @@ export class SpaceClient {
     })
   }
 
-  /** Decrypts messages that arrived before their key did. */
-  async redecryptPending(): Promise<void> {
-    for (const { channelId, message } of [...this.pendingRaw.values()]) {
-      const opened = await this.decrypt(channelId, message)
-      if (!opened.pending) this.put(channelId, opened)
+  /**
+   * Fetches an answered message that the history does not hold yet. The quote always shows the
+   * original, never a copy from the answer that its author could have made up.
+   */
+  async loadQuoted(channelId: string, reply: MessageRef): Promise<void> {
+    const key = `${channelId}:${reply.seq}`
+    if (this.loadingQuotes.has(key)) return
+    this.loadingQuotes.add(key)
+    try {
+      const page = await this.call<MessagesPage>(
+        'GET',
+        `/c/${channelId}/messages?before=${reply.seq + 1}&limit=1`,
+      )
+      const found = page.messages.find((m) => m.seq === reply.seq)
+      const message = found ? await this.decrypt(channelId, found) : null
+      store.set((s) => ({
+        quoted: { ...s.quoted, [channelId]: { ...s.quoted[channelId], [reply.seq]: message } },
+      }))
+    } finally {
+      this.loadingQuotes.delete(key)
     }
+  }
+
+  /** Decrypts messages and reactions that arrived before their key did. */
+  redecryptPending(): Promise<void> {
+    return this.changes.run(async () => {
+      for (const { channelId, message } of [...this.pendingRaw.values()]) {
+        const opened = await this.decrypt(channelId, message)
+        if (!opened.pending) this.update(channelId, opened.seq, () => opened)
+      }
+      for (const { channelId, seq, reaction } of [...this.pendingReactions.values()]) {
+        await this.onReaction(channelId, seq, reaction.memberId, reaction)
+      }
+    })
   }
 
   private signer = (message: Uint8Array) => signWithDevice(this.device, message)
@@ -976,7 +1119,17 @@ export class SpaceClient {
     }
   }
 
-  async send(channelId: string, body: string, files: Attachment[] = []): Promise<void> {
+  /** The parts of a message that travel only if there are any. */
+  private extras(text: MessageDraft, files: Attachment[]) {
+    return {
+      ...(files.length > 0 ? { files } : {}),
+      ...(text.reply ? { reply: text.reply } : {}),
+      ...(text.mentions.length > 0 ? { mentions: text.mentions } : {}),
+    }
+  }
+
+  async send(channelId: string, text: MessageDraft, files: Attachment[] = []): Promise<void> {
+    const { body } = text
     const fileIds = files.flatMap((f) => (f.preview ? [f.id, f.preview.id] : [f.id]))
     for (let attempt = 0; attempt < 3; attempt++) {
       const keys = this.keys
@@ -986,7 +1139,7 @@ export class SpaceClient {
       const data = await encryptMessage(
         keys,
         this.context(channelId, keyIndex, msgId),
-        { v: 2, t: 'text', body, rev: 0, ...(files.length > 0 ? { files } : {}) },
+        { v: 2, t: 'text', body, rev: 0, ...this.extras(text, files) },
         this.signer,
       )
       try {
@@ -1004,6 +1157,10 @@ export class SpaceClient {
           ts: stored.ts,
           body,
           files,
+          reply: text.reply,
+          mentions: text.mentions,
+          // Someone may have reacted before the answer to this request arrived.
+          reactions: this.shown(channelId, stored.seq)?.reactions ?? [],
           rev: 0,
           edited: false,
         })
@@ -1019,7 +1176,7 @@ export class SpaceClient {
     throw new NotReadyError()
   }
 
-  async edit(channelId: string, message: ChatMessage, body: string): Promise<void> {
+  async edit(channelId: string, message: ChatMessage, text: MessageDraft): Promise<void> {
     const keys = this.keys
     if (keys.length === 0) throw new NotReadyError()
     const keyIndex = keys.length - 1
@@ -1027,17 +1184,46 @@ export class SpaceClient {
     const data = await encryptMessage(
       keys,
       this.context(channelId, keyIndex, message.msgId),
-      {
-        v: 2,
-        t: 'text',
-        body,
-        rev,
-        ...(message.files.length > 0 ? { files: message.files } : {}),
-      },
+      { v: 2, t: 'text', body: text.body, rev, ...this.extras(text, message.files) },
       this.signer,
     )
     await this.call('PUT', `/c/${channelId}/messages/${message.seq}`, { keyIndex, data })
-    this.put(channelId, { ...message, body, rev, edited: true, mdid: this.mdid })
+    this.update(channelId, message.seq, (m) => ({
+      ...m,
+      ...text,
+      rev,
+      edited: true,
+      mdid: this.mdid,
+    }))
+  }
+
+  /** Adds an emoji to this member's reaction to a message, or takes it back. */
+  async toggleReaction(channelId: string, message: ChatMessage, emoji: string): Promise<void> {
+    const me = this.item.memberId
+    const reactions = (this.shown(channelId, message.seq) ?? message).reactions
+    const mine = reactions.find((r) => r.memberId === me)?.emojis ?? []
+    const emojis = mine.includes(emoji) ? mine.filter((e) => e !== emoji) : [...mine, emoji]
+    const path = `/c/${channelId}/messages/${message.seq}/reaction`
+    if (emojis.length === 0) {
+      await this.call('DELETE', path)
+    } else {
+      const keys = this.keys
+      if (keys.length === 0) throw new NotReadyError()
+      const keyIndex = keys.length - 1
+      const data = await sealReaction(
+        keys,
+        this.context(channelId, keyIndex, message.msgId),
+        { v: 2, t: 'reaction', emojis },
+        this.signer,
+      )
+      await this.call('PUT', path, { keyIndex, data })
+    }
+    this.setReaction(
+      channelId,
+      message.seq,
+      me,
+      emojis.length > 0 ? { memberId: me, emojis } : null,
+    )
   }
 
   async deleteMessage(channelId: string, message: ChatMessage): Promise<void> {
@@ -1134,24 +1320,39 @@ export class SpaceClient {
 
   // ---------- Realtime ----------
 
+  private async onMessage(channelId: string, stored: StoredMessage): Promise<void> {
+    const message = await this.decrypt(channelId, stored)
+    this.put(channelId, message)
+    const me = this.item.memberId
+    if (stored.memberId === me || this.host.activeChannel() === channelId) return
+    const answered = message.reply && this.shown(channelId, message.reply.seq)
+    const forMe =
+      message.mentions.includes(me) ||
+      (!!answered && answered.memberId === me && answered.msgId === message.reply?.msgId)
+    store.set((s) => ({
+      unread: { ...s.unread, [channelId]: (s.unread[channelId] ?? 0) + 1 },
+      ...(forMe ? { mentioned: { ...s.mentioned, [channelId]: true } } : {}),
+    }))
+  }
+
   async onEvent(event: SpaceEvent): Promise<void> {
     switch (event.type) {
-      case 'message': {
-        const message = await this.decrypt(event.channelId, event.message)
-        this.put(event.channelId, message)
-        const mine = event.message.memberId === this.item.memberId
-        if (!mine && this.host.activeChannel() !== event.channelId) {
-          store.set((s) => ({
-            unread: { ...s.unread, [event.channelId]: (s.unread[event.channelId] ?? 0) + 1 },
-          }))
-        }
+      case 'message':
+        await this.changes.run(() => this.onMessage(event.channelId, event.message))
         break
-      }
       case 'message_updated':
-        this.put(event.channelId, await this.decrypt(event.channelId, event.message))
+        await this.changes.run(async () => {
+          const message = await this.decrypt(event.channelId, event.message)
+          this.update(event.channelId, message.seq, () => message)
+        })
+        break
+      case 'reaction':
+        await this.changes.run(() =>
+          this.onReaction(event.channelId, event.seq, event.memberId, event.reaction),
+        )
         break
       case 'message_deleted':
-        this.drop(event.channelId, event.seq)
+        await this.changes.run(async () => this.drop(event.channelId, event.seq))
         break
       case 'space_changed':
         await this.refresh()

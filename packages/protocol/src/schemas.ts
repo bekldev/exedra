@@ -46,6 +46,10 @@ export const LIMITS = {
   /** Every attached image may bring a smaller preview as a file of its own. */
   fileRefsPerMessage: 20,
   pendingFilesPerMember: 40,
+  mentionsPerMessage: 50,
+  /** Different emojis one person can put on a message. */
+  emojisPerReaction: 10,
+  reactionBytes: 4096,
 } as const
 
 /** Encrypted files travel and are stored in chunks of this size; only the last may be shorter. */
@@ -310,6 +314,12 @@ export const SendMessageRequest = z.object({
 export const EditMessageRequest = z.object({
   keyIndex: KeyIndex,
   data: Bytes(LIMITS.messageBytes).min(1),
+})
+
+/** Replaces everything the member reacted to the message with. */
+export const ReactRequest = z.object({
+  keyIndex: KeyIndex,
+  data: Bytes(LIMITS.reactionBytes).min(1),
 })
 
 /** Announces an upload. `size` is the size after padding and encryption. */

@@ -34,6 +34,12 @@ export const Attachment = FileRef.extend({
 })
 export type Attachment = z.infer<typeof Attachment>
 
+/**
+ * Stands for a mention inside a message body: the n-th of these characters belongs to the n-th
+ * entry of `mentions`. The name comes from the reader's member list, so it stays current.
+ */
+export const MENTION_MARK = '\uFFFC'
+
 /** The content of a chat message. Edits replace the stored ciphertext and raise `rev`. */
 export const MessageContent = z
   .object({
@@ -42,9 +48,34 @@ export const MessageContent = z
     body: z.string().max(MAX_TEXT_LENGTH),
     rev: z.number().int().min(0).max(10_000),
     files: z.array(Attachment).min(1).max(LIMITS.filesPerMessage).optional(),
+    /** The message this one answers. Clients load it themselves, so nobody can misquote it. */
+    reply: z.object({ seq: z.number().int().min(1), msgId: Id }).optional(),
+    mentions: z.array(Id).min(1).max(LIMITS.mentionsPerMessage).optional(),
   })
   .refine((c) => c.body.length > 0 || c.files !== undefined, 'a message needs text or a file')
 export type MessageContent = z.infer<typeof MessageContent>
+
+const PICTURE =
+  '\\p{Extended_Pictographic}(?:\\ufe0f|\\p{Emoji_Modifier})?(?:[\\u{e0020}-\\u{e007e}]+\\u{e007f})?'
+
+/** Exactly one emoji, so that a reaction cannot carry other text. */
+export const Emoji = z
+  .string()
+  .max(40)
+  .regex(
+    new RegExp(
+      `^(?:\\p{Regional_Indicator}{2}|[0-9#*]\\ufe0f?\\u20e3|${PICTURE}(?:\\u200d${PICTURE})*)$`,
+      'u',
+    ),
+  )
+
+/** Everything one person reacted to a message with. */
+export const ReactionContent = z.object({
+  v: z.literal(2),
+  t: z.literal('reaction'),
+  emojis: z.array(Emoji).min(1).max(LIMITS.emojisPerReaction),
+})
+export type ReactionContent = z.infer<typeof ReactionContent>
 
 /** Sent inside the space's MLS group with every commit: all space keys and known member keys. */
 export const Handover = z.object({
