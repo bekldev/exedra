@@ -377,9 +377,11 @@ export const MuteRequest = z.object({
 })
 
 /** What a device sends over a space socket. */
-export const SpaceClientEvent = z.object({
-  v: z.literal(2),
-  type: z.literal('active'),
-  active: z.boolean(),
-})
+export const SpaceClientEvent = z.discriminatedUnion('type', [
+  z.object({ v: z.literal(2), type: z.literal('active'), active: z.boolean() }),
+  /** What the person shares with the other members. Both are off until they turn them on. */
+  z.object({ v: z.literal(2), type: z.literal('share'), online: z.boolean(), typing: z.boolean() }),
+  /** Sealed with the space key: in which channel the person is typing. */
+  z.object({ v: z.literal(2), type: z.literal('typing'), data: z.string().max(256).regex(b64u) }),
+])
 export type SpaceClientEvent = z.infer<typeof SpaceClientEvent>

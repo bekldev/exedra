@@ -296,6 +296,9 @@ export type SpaceEvent =
   | { v: 2; type: 'welcome' }
   | { v: 2; type: 'mailbox' }
   | { v: 2; type: 'call'; channelId: string; participants: CallParticipant[] }
+  /** Members who share their status and have the app open; `active` while they use it. */
+  | { v: 2; type: 'presence'; members: { memberId: string; active: boolean }[] }
+  | { v: 2; type: 'typing'; memberId: string; data: string }
 
 export interface ApiErrorBody {
   error: string

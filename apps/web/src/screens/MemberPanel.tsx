@@ -2,7 +2,8 @@ import { useState } from 'react'
 import { X } from 'lucide-react'
 import type { Role } from '@exedra/protocol'
 import { t } from '../i18n/index.ts'
-import { errorKey, useEngine, useNames, useVerified } from '../lib/hooks.ts'
+import { PresenceDot } from '../components/Presence.tsx'
+import { errorKey, useEngine, useNames, usePresence, useVerified } from '../lib/hooks.ts'
 import { type MemberView, type SpaceView, navigate } from '../lib/store.ts'
 import { ConfirmDialog, SafetyCodeDialog } from './Dialogs.tsx'
 
@@ -13,6 +14,7 @@ export function MemberPanel({ space, onClose }: { space: SpaceView; onClose: () 
   const engine = useEngine()
   const names = useNames()
   const isVerified = useVerified()
+  const presence = usePresence(space.spaceId)
   const guild = space
   const me = space.myMemberId
   const [open, setOpen] = useState<string | null>(null)
@@ -72,7 +74,7 @@ export function MemberPanel({ space, onClose }: { space: SpaceView; onClose: () 
                   onClick={() => setOpen(open === m.memberId ? null : m.memberId)}
                 >
                   <span className="name">
-                    <span className="dot" aria-hidden="true" />
+                    {presence ? <PresenceDot state={presence(m.memberId)} /> : null}
                     <span>{names(m.memberId)}</span>
                   </span>
                   {m.memberId === me ? (

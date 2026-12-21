@@ -1,4 +1,5 @@
-import { useCallback } from 'react'
+import { useCallback, useMemo } from 'react'
+import type { PresenceState } from '../components/Presence.tsx'
 import { t } from '../i18n/index.ts'
 import type { Engine } from './engine.ts'
 import { NotReadyError } from './space.ts'
@@ -89,4 +90,17 @@ export function useVerified(): (spaceId: string, memberId: string) => boolean {
 /** The other member of a direct message, if they joined already. */
 export function dmPeer(space: SpaceView): MemberView | null {
   return space.members.find((m) => m.memberId !== space.myMemberId) ?? null
+}
+
+/** Whether a member uses the app right now, or null if this person does not share their own status. */
+export function usePresence(spaceId: string): ((memberId: string) => PresenceState) | null {
+  const on = useApp((s) => s.share.online)
+  const list = useApp((s) => s.presence[spaceId])
+  return useMemo(() => {
+    if (!on) return null
+    return (memberId: string) => {
+      const active = list?.[memberId]
+      return active === undefined ? 'offline' : active ? 'online' : 'away'
+    }
+  }, [on, list])
 }

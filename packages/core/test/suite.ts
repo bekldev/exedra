@@ -881,6 +881,55 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
       )
     })
 
+    it('shares presence and typing only among members who share them', async () => {
+      const h = await setup()
+      const { members } = await guildWith(h, 3)
+      const [alice, bob, carol] = members as [Member, Member, Member]
+      const [a, b, c] = [await alice.socket(), await bob.socket(), await carol.socket()]
+      type Presence = Extract<ServerEvent, { type: 'presence' }>
+      const presence = (members: Presence['members']) => (e: ServerEvent) =>
+        e.type === 'presence' && JSON.stringify(e.members) === JSON.stringify(members)
+      const sorted = (list: Presence['members']) =>
+        [...list].sort((x, y) => (x.memberId < y.memberId ? -1 : 1))
+
+      a.send({ v: 2, type: 'share', online: true, typing: true })
+      await a.next(presence([{ memberId: alice.memberId, active: false }]))
+      b.send({ v: 2, type: 'active', active: true })
+      b.send({ v: 2, type: 'share', online: true, typing: true })
+      const both = sorted([
+        { memberId: alice.memberId, active: false },
+        { memberId: bob.memberId, active: true },
+      ])
+      await a.next(presence(both))
+      await b.next(presence(both))
+      a.send({ v: 2, type: 'active', active: true })
+      const awake = both.map((m) => ({ ...m, active: true }))
+      await b.next(presence(awake))
+
+      // Who does not share sees nothing, and others do not learn that they type.
+      c.send({ v: 2, type: 'typing', data: 'c2VhbGVk' })
+      a.send({ v: 2, type: 'typing', data: 'c2VhbGVk' })
+      expect(await b.next((e) => e.type === 'typing')).toEqual({
+        v: 2,
+        type: 'typing',
+        memberId: alice.memberId,
+        data: 'c2VhbGVk',
+      })
+      a.send({ v: 2, type: 'share', online: true, typing: false })
+      a.send({ v: 2, type: 'typing', data: 'YWdhaW4' })
+      b.send({ v: 2, type: 'typing', data: 'Ym9i' })
+
+      b.close()
+      await a.next(presence([{ memberId: alice.memberId, active: true }]))
+      a.send({ v: 2, type: 'share', online: false, typing: false })
+      await expect(
+        c.next((e) => e.type === 'presence' || e.type === 'typing', 500),
+      ).rejects.toThrow('timeout')
+      await expect(a.next((e) => e.type === 'typing', 200)).rejects.toThrow('timeout')
+      a.close()
+      c.close()
+    })
+
     it('lists edits and deletions since a cursor', async () => {
       const h = await setup()
       const { members, channelId } = await guildWith(h, 2)

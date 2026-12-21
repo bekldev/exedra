@@ -70,6 +70,7 @@ import {
   openProfile,
   openReaction,
   openSpaceName,
+  openTyping,
   processIncoming,
   randomKey,
   sealChannelName,
@@ -79,6 +80,7 @@ import {
   sealProfile,
   sealReaction,
   sealSpaceName,
+  sealTyping,
   sealedFileSize,
   signMemberKeys,
   signWithDevice,
@@ -86,6 +88,7 @@ import {
   verifyMemberKeys,
 } from '@exedra/crypto'
 import { isApiError, memberRequest, spaceRequest } from './api.ts'
+import { TYPING_MAX_AGE_MS, showTyping, stopTyping } from './presence.ts'
 import type { PushKeys } from './push.ts'
 import type { IndexSource } from './search.ts'
 import type { PreparedFile } from './attachments.ts'
@@ -1442,9 +1445,25 @@ export class SpaceClient {
     }))
   }
 
+  private async onTyping(memberId: string, data: string): Promise<void> {
+    if (!store.get().share.typing || memberId === this.item.memberId) return
+    const notice = await openTyping(this.keys, this.spaceId, memberId, data).catch(() => null)
+    if (!notice || Math.abs(Date.now() - notice.at) > TYPING_MAX_AGE_MS) return
+    const channel = this.snapshot?.channels.find((c) => c.id === notice.channelId)
+    if (channel?.kind !== 'text') return
+    showTyping(notice.channelId, memberId)
+  }
+
+  /** Seals a notice that this person is typing in a channel, or null without a key. */
+  sealTyping(channelId: string): Promise<string> | null {
+    if (this.status() !== 'ready') return null
+    return sealTyping(this.keys, this.spaceId, this.item.memberId, { channelId, at: Date.now() })
+  }
+
   async onEvent(event: SpaceEvent): Promise<void> {
     switch (event.type) {
       case 'message':
+        stopTyping(event.channelId, event.message.memberId)
         await this.changes.run(() => this.onMessage(event.channelId, event.message))
         this.host.changed(this.spaceId, event.channelId)
         break
@@ -1487,6 +1506,18 @@ export class SpaceClient {
         break
       case 'space_removed':
         this.host.removed(this.spaceId)
+        break
+      case 'presence':
+        if (!store.get().share.online) break
+        store.set((s) => ({
+          presence: {
+            ...s.presence,
+            [this.spaceId]: Object.fromEntries(event.members.map((m) => [m.memberId, m.active])),
+          },
+        }))
+        break
+      case 'typing':
+        await this.onTyping(event.memberId, event.data)
         break
       case 'hello': {
         // After a lost connection the open channel may have missed messages.

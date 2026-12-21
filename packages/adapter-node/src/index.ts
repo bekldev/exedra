@@ -17,6 +17,7 @@ import {
   type SocketAttachment,
   type ServerEvent,
   type SocketHub,
+  type SocketState,
   type SqlStorage,
   type SqlValue,
   createActor,
@@ -97,9 +98,13 @@ class NodeSocketHub implements SocketHub {
     return n
   }
 
-  setActive(connId: string, active: boolean): void {
+  list(): SocketAttachment[] {
+    return [...this.sockets.values()].map((s) => s.attachment)
+  }
+
+  update(connId: string, state: SocketState): void {
     const socket = this.sockets.get(connId)
-    if (socket) socket.attachment.active = active
+    if (socket) Object.assign(socket.attachment, state)
   }
 }
 
@@ -362,7 +367,9 @@ export function createNodeApp(options: NodeAppOptions) {
             a.socketMessage?.(attachment, String(data))
           })
           ws.on('close', () => {
-            instance(target.kind, target.id).sockets.sockets.delete(attachment.connId)
+            const { sockets, actor } = instance(target.kind, target.id)
+            sockets.sockets.delete(attachment.connId)
+            ;(actor as { socketClosed?: (a: SocketAttachment) => void }).socketClosed?.(attachment)
           })
         })
       })

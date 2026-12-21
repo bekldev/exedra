@@ -5,6 +5,7 @@ import {
   type SpaceClientEvent,
   type SpaceEvent,
 } from '@exedra/protocol'
+import { SHARE_NOTHING, type Share } from './store.ts'
 
 const MAX_BACKOFF = 30_000
 /** Close codes after which reconnecting is pointless: revoked, removed, space deleted. */
@@ -97,6 +98,8 @@ export interface SpaceSocketSource {
   token(spaceId: string): Promise<string | null>
   onEvent(spaceId: string, event: SpaceEvent): void
   onClosed(spaceId: string): void
+  /** The connection to a space opened or broke. */
+  onState(spaceId: string, open: boolean): void
 }
 
 /**
@@ -108,6 +111,7 @@ export class SocketManager {
   private readonly spaces = new Map<string, ReconnectingSocket<SpaceEvent>>()
   private accountOpen = false
   private active = false
+  private share: Share = SHARE_NOTHING
 
   private readonly source: SpaceSocketSource
 
@@ -144,8 +148,9 @@ export class SocketManager {
         },
         (e) => this.source.onEvent(id, e),
         (open, final) => {
-          // A new connection counts as inactive until the device says otherwise.
-          if (open && this.active) this.report(socket)
+          // A new connection counts as inactive and sharing nothing until the device says otherwise.
+          if (open) this.report(socket, true)
+          this.source.onState(id, open)
           if (final) this.source.onClosed(id)
         },
       )
@@ -153,8 +158,24 @@ export class SocketManager {
     }
   }
 
-  private report(socket: ReconnectingSocket<SpaceEvent>): void {
-    socket.send({ v: 2, type: 'active', active: this.active } satisfies SpaceClientEvent)
+  private report(socket: ReconnectingSocket<SpaceEvent>, fresh = false): void {
+    if (!fresh || this.active) {
+      socket.send({ v: 2, type: 'active', active: this.active } satisfies SpaceClientEvent)
+    }
+    if (fresh && !this.share.online && !this.share.typing) return
+    socket.send({ v: 2, type: 'share', ...this.share } satisfies SpaceClientEvent)
+  }
+
+  /** What this person lets the other members see. */
+  setShare(share: Share): void {
+    this.share = share
+    for (const socket of this.spaces.values()) {
+      socket.send({ v: 2, type: 'share', ...share } satisfies SpaceClientEvent)
+    }
+  }
+
+  send(spaceId: string, event: SpaceClientEvent): void {
+    this.spaces.get(spaceId)?.send(event)
   }
 
   /** Tells every space whether this device is in use, so it needs no push. */

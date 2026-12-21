@@ -125,6 +125,8 @@ export const KeyringRoot = z.object({
   seed: Key32,
   /** Safety codes the person confirmed, keyed by `spaceId:memberId`. */
   verified: z.record(z.string().max(140), z.object({ fingerprint: B64.max(64), at: z.number() })),
+  /** Whether others may see when the person is online and typing. Off when missing. */
+  share: z.object({ online: z.boolean(), typing: z.boolean() }).optional(),
 })
 export type KeyringRoot = z.infer<typeof KeyringRoot>
 

@@ -23,7 +23,13 @@ export interface SocketAttachment {
   device: string
   /** The person is using the app on this device right now, as the device reported. */
   active?: boolean
+  /** The person lets the other members see when they are online. */
+  online?: boolean
+  /** The person lets the other members see when they are typing. */
+  typing?: boolean
 }
+
+export type SocketState = Partial<Pick<SocketAttachment, 'active' | 'online' | 'typing'>>
 
 export type ServerEvent = AccountEvent | SpaceEvent
 
@@ -32,7 +38,8 @@ export interface SocketHub {
   send(event: ServerEvent, filter?: (a: SocketAttachment) => boolean): void
   close(filter: (a: SocketAttachment) => boolean, code: number, reason: string): void
   count(filter?: (a: SocketAttachment) => boolean): number
-  setActive(connId: string, active: boolean): void
+  list(): SocketAttachment[]
+  update(connId: string, state: SocketState): void
 }
 
 export interface Clock {

@@ -137,12 +137,26 @@ export interface AppState {
   /** Current safety code fingerprints, keyed by `spaceId:memberId`. */
   safety: Record<string, string>
   calls: Record<string, CallParticipant[]>
+  /** What this person lets others see; synced across their devices. */
+  share: Share
+  /** Members who share their status and have the app open, by space; true while in use. */
+  presence: Record<string, Record<string, boolean>>
+  /** Who is typing, by channel and member, with the time until it is shown. */
+  typing: Record<string, Record<string, number>>
   online: boolean
   /** Notifications on this device. */
   push: PushState
   route: Route
   notice: string | null
 }
+
+/** What a person lets the other members see. */
+export interface Share {
+  online: boolean
+  typing: boolean
+}
+
+export const SHARE_NOTHING: Share = { online: false, typing: false }
 
 type Listener = () => void
 
@@ -228,6 +242,9 @@ export const emptyState = {
   verified: {},
   safety: {},
   calls: {},
+  share: SHARE_NOTHING,
+  presence: {},
+  typing: {},
 } satisfies Partial<AppState>
 
 export const store = new Store<AppState>({

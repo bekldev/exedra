@@ -22,6 +22,10 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
   const engine = useEngine()
   const me = useApp((s) => s.account)!
   const push = useApp((s) => s.push)
+  const share = useApp((s) => s.share)
+  const [shareError, setShareError] = useState<MessageKey | null>(null)
+  /** Choices that are still being saved. */
+  const [saving, setSaving] = useState<Record<string, boolean>>({})
   const [theme, setThemeState] = useState<Theme>(getTheme())
   const [name, setName] = useState(me.displayName)
   const [newCode, setNewCode] = useState(false)
@@ -148,6 +152,42 @@ export function Settings({ onMenu }: { onMenu: () => void }) {
                 <option value="dark">{t('settings.themeDark')}</option>
               </select>
             </div>
+          </section>
+
+          <section className="settings-section" aria-labelledby="settings-share">
+            <div>
+              <h2 id="settings-share" className="title-lg">
+                {t('share.title')}
+              </h2>
+              <p className="body-sm muted">{t('share.intro')}</p>
+            </div>
+            {(['online', 'typing'] as const).map((what) => (
+              <label key={what} className="check">
+                <input
+                  type="checkbox"
+                  checked={saving[what] ?? share[what]}
+                  onChange={(e) => {
+                    const on = e.target.checked
+                    setShareError(null)
+                    setSaving((s) => ({ ...s, [what]: on }))
+                    engine
+                      .setShare({ [what]: on })
+                      .catch((err: unknown) => setShareError(errorKey(err)))
+                      .finally(() =>
+                        setSaving((s) =>
+                          Object.fromEntries(Object.entries(s).filter(([k]) => k !== what)),
+                        ),
+                      )
+                  }}
+                />
+                <span>{t(what === 'online' ? 'share.online' : 'share.typing')}</span>
+              </label>
+            ))}
+            {shareError ? (
+              <p className="body-sm error-text" role="alert">
+                {t(shareError)}
+              </p>
+            ) : null}
           </section>
 
           <section className="settings-section" aria-labelledby="settings-push">
