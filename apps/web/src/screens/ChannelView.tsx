@@ -909,11 +909,6 @@ export function ChannelView({
             ) : null}
             {typing.length > 0 && !editing && progress === null && !error ? (
               <p className="composer-note typing-note">{typingText(typing)}</p>
-            ) : !editing && progress === null && !error ? (
-              <p className="composer-note format-hint" id={`format-${channelId}`}>
-                <strong>**{t('format.bold')}**</strong> <em>*{t('format.italic')}*</em>{' '}
-                <code>`{t('format.code')}`</code> <code>```{t('format.block')}```</code>
-              </p>
             ) : null}
           </div>
         </div>
