@@ -599,6 +599,11 @@ select {
 .main-header .titles {
   min-width: 0;
 }
+.main-header h1 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .main-header .titles p {
   margin: 0;
 }
@@ -1045,6 +1050,52 @@ button.quote:hover {
   gap: var(--ex-space-lg);
   overflow-y: auto;
 }
+.search-hits {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ex-space-xs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.search-hit {
+  display: block;
+  width: 100%;
+  padding: var(--ex-space-sm);
+  border: 1px solid var(--ex-outline-variant);
+  border-radius: var(--ex-radius-default);
+  background: var(--ex-surface-container-lowest);
+  color: var(--ex-on-surface);
+  text-align: left;
+  cursor: pointer;
+}
+.search-hit:hover {
+  border-color: var(--ex-outline);
+}
+.search-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--ex-space-sm);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ex-on-surface-variant);
+}
+.search-meta .quote-name {
+  color: var(--ex-on-surface);
+}
+.search-text {
+  display: block;
+  font-size: 13px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.search-text mark {
+  background: transparent;
+  color: var(--ex-primary);
+  font-weight: 700;
+  text-decoration: underline;
+}
 .member-row {
   display: flex;
   align-items: center;
@@ -1352,6 +1403,9 @@ button.quote:hover {
 /* ---------- Mobile ---------- */
 
 @media (max-width: 767px) {
+  .main-header .wide-only {
+    display: none;
+  }
   .mobile-only {
     display: inline-flex;
   }

@@ -46,6 +46,7 @@ import { deviceLabel } from './device.ts'
 import { Keyring } from './keyring.ts'
 import { NotReadyError, SpaceClient, type SpaceHost, prepareMembership } from './space.ts'
 import { PushClient, closeNotifications } from './push.ts'
+import { SearchIndex } from './search.ts'
 import { SocketManager } from './socket.ts'
 import { type ChatMessage, type MessageDraft, type MessageRef, navigate, store } from './store.ts'
 import {
@@ -87,6 +88,7 @@ export class Engine implements SpaceHost {
   readonly accountId: string
   readonly deviceId: string
   readonly push: PushClient
+  readonly search: SearchIndex
   private accountKey: Uint8Array
   private readonly deviceSecret: Uint8Array
   private readonly hooks: EngineHooks
@@ -121,6 +123,10 @@ export class Engine implements SpaceHost {
     )
     this.accountId = account.accountId
     this.deviceId = account.deviceId
+    this.search = new SearchIndex(
+      db,
+      (spaceId, channelId) => this.clients.get(spaceId)?.indexSource(channelId) ?? null,
+    )
     this.push = new PushClient(account.pushKey, () => this.updatePush())
   }
 
@@ -187,6 +193,19 @@ export class Engine implements SpaceHost {
 
   epochChanged(spaceId: string): void {
     this.epochListeners.forEach((l) => l(spaceId))
+  }
+
+  changed(spaceId: string, channelId?: string): void {
+    if (channelId) this.search.changed(spaceId, channelId)
+    else void this.updateSearch(spaceId, false).catch(() => undefined)
+  }
+
+  /** Drops the search indexes of deleted channels and, if asked, updates the others. */
+  private async updateSearch(spaceId: string, refresh: boolean): Promise<void> {
+    const snapshot = this.clients.get(spaceId)?.snapshot
+    if (!snapshot || this.stopped) return
+    const ids = snapshot.channels.map((c) => c.id)
+    await (refresh ? this.search.refresh(spaceId, ids) : this.search.prune(spaceId, ids))
   }
 
   mailbox(spaceId: string): void {
@@ -482,6 +501,7 @@ export class Engine implements SpaceHost {
       await this.lockOut(client).catch(() => undefined)
       await client.updatePush(this.push.keys).catch(() => undefined)
       await this.processMailbox(client.spaceId)
+      void this.updateSearch(client.spaceId, true).catch(() => undefined)
     } catch (err) {
       if (isApiError(err, 'not_found')) {
         await this.handleMissing(client)
@@ -554,6 +574,7 @@ export class Engine implements SpaceHost {
     if (fromKeyring) await this.keyring.updateSpace(spaceId, () => null).catch(() => undefined)
     await this.db.delete(`group:${spaceId}`)
     await this.db.delete(`push:${spaceId}`)
+    await this.search.forget(spaceId)
     await this.db.deletePrefix(`kp:${spaceId}:`)
     await this.db.deletePrefix(`kplr:${spaceId}:`)
     const route = store.get().route
@@ -569,6 +590,8 @@ export class Engine implements SpaceHost {
         unread: without(s.unread, channels),
         mentioned: without(s.mentioned, channels),
         quoted: without(s.quoted, channels),
+        detached: without(s.detached, channels),
+        search: s.search?.spaceId === spaceId ? null : s.search,
       }
     })
     if ((route.name === 'guild' || route.name === 'dm') && route.spaceId === spaceId) {
@@ -656,6 +679,8 @@ export class Engine implements SpaceHost {
       mentioned: { ...s.mentioned, [channelId]: false },
     }))
     this.clearNotifications()
+    // The way to a certain message loads the history around it instead.
+    if (store.get().jump?.channelId === channelId) return
     const client = this.clients.get(spaceId)
     if (client) void client.loadLatest(channelId).catch(() => undefined)
   }
@@ -731,8 +756,35 @@ export class Engine implements SpaceHost {
     return this.require(spaceId).deleteMessage(channelId, message)
   }
 
-  loadOlder(spaceId: string, channelId: string, limit?: number): Promise<void> {
-    return this.require(spaceId).loadOlder(channelId, limit)
+  loadOlder(spaceId: string, channelId: string): Promise<void> {
+    return this.require(spaceId).loadOlder(channelId)
+  }
+
+  loadNewer(spaceId: string, channelId: string): Promise<void> {
+    return this.require(spaceId).loadNewer(channelId)
+  }
+
+  loadLatest(spaceId: string, channelId: string): Promise<void> {
+    return this.require(spaceId).loadLatest(channelId)
+  }
+
+  /** Loads a message and those around it. Resolves to false if it does not exist any more. */
+  loadAround(spaceId: string, channelId: string, seq: number): Promise<boolean> {
+    return this.require(spaceId).loadAround(channelId, seq)
+  }
+
+  /** Opens the channel of a message and leads to it. */
+  openMessage(spaceId: string, channelId: string, seq: number): void {
+    // What was loaded of another channel may be outdated, so it starts from scratch.
+    if (this.active?.channelId !== channelId) {
+      store.set((s) => ({
+        messages: { ...s.messages, [channelId]: [] },
+        detached: { ...s.detached, [channelId]: false },
+      }))
+    }
+    store.set({ jump: { channelId, seq } })
+    const kind = store.get().spaces[spaceId]?.kind
+    navigate(kind === 'dm' ? { name: 'dm', spaceId } : { name: 'guild', spaceId, channelId })
   }
 
   // ---------- Creating and joining ----------

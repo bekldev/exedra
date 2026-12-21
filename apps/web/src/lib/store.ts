@@ -97,6 +97,13 @@ export interface AccountView {
   recoveryCode: boolean
 }
 
+export interface SearchState {
+  spaceId: string
+  query: string
+  scope: 'channel' | 'space'
+  author: string | null
+}
+
 export type Route =
   | { name: 'home' }
   | { name: 'guild'; spaceId: string; channelId: string | null }
@@ -114,6 +121,12 @@ export interface AppState {
   messages: Record<string, ChatMessage[]>
   /** Whether older messages exist on the server for a channel. */
   more: Record<string, boolean>
+  /** Channels whose loaded part of the history ends before the newest message. */
+  detached: Record<string, boolean>
+  /** The message a click on a quote or a search result leads to. */
+  jump: { channelId: string; seq: number } | null
+  /** The open search; it stays while the person looks at results in other channels. */
+  search: SearchState | null
   unread: Record<string, number>
   /** Channels with unread messages that mention or answer this person. */
   mentioned: Record<string, boolean>
@@ -206,6 +219,9 @@ export const emptyState = {
   status: {},
   messages: {},
   more: {},
+  detached: {},
+  jump: null,
+  search: null,
   unread: {},
   mentioned: {},
   quoted: {},

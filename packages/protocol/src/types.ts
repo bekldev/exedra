@@ -205,6 +205,16 @@ export interface MessagesPage {
   more: boolean
 }
 
+/** Edits and deletions since a cursor, so that a device can update what it keeps of a channel. */
+export interface ChangesPage {
+  /** The message as it is now, or null if it was deleted. */
+  changes: { seq: number; message: StoredMessage | null }[]
+  /** Where the next request continues. */
+  cursor: number
+  lastSeq: number
+  more: boolean
+}
+
 // ---------- Calls ----------
 
 export interface CallParticipant {

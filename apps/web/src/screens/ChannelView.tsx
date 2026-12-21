@@ -16,6 +16,7 @@ import {
   CornerUpLeft,
   Menu,
   Paperclip,
+  Search,
   ShieldAlert,
   SmilePlus,
   UserPlus,
@@ -52,10 +53,9 @@ import {
 } from '../lib/store.ts'
 import { InviteDialog, SafetyCodeDialog } from './Dialogs.tsx'
 import { MemberPanel } from './MemberPanel.tsx'
+import { SearchPanel } from './SearchPanel.tsx'
 
 const EMPTY: ChatMessage[] = []
-/** How far a click on a quote may reach back: pages of the largest size. */
-const JUMP_PAGES = 10
 
 const elementId = (channelId: string, seq: number) => `msg-${channelId}-${seq}`
 
@@ -207,7 +207,12 @@ export function ChannelView({
   const messages = useApp((s) => s.messages[channelId] ?? EMPTY)
   const more = useApp((s) => s.more[channelId] ?? false)
   const status = useApp((s) => s.status[spaceId])
+  /** The loaded history ends before the newest message. */
+  const detached = useApp((s) => s.detached[channelId] ?? false)
+  const jump = useApp((s) => (s.jump?.channelId === channelId ? s.jump : null))
+  const searching = useApp((s) => s.search?.spaceId === spaceId)
   const [loadingOlder, setLoadingOlder] = useState(false)
+  const [loadingNewer, setLoadingNewer] = useState(false)
   const [draft, setDraft] = useState('')
   const [editing, setEditing] = useState<ChatMessage | null>(null)
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null)
@@ -231,6 +236,8 @@ export function ChannelView({
   const atEnd = useRef(true)
   /** On the way to an answered message, whose history may still have to load. */
   const jumping = useRef(false)
+  /** Newer messages are being added below the ones that are read right now. */
+  const continuing = useRef(false)
   const input = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
   const sending = useRef<AbortController | null>(null)
@@ -244,6 +251,7 @@ export function ChannelView({
   const channelName = channel.name ?? '…'
   const title = guild ? `# ${channelName}` : dmName(spaceId)
   const target = guild ? `#${channelName}` : dmName(spaceId)
+  const present = space.members.filter((m) => !m.left).length
   const canManage = space.myRole === 'owner' || space.myRole === 'admin'
   const ready = status === 'ready'
   const muted = space.muted.includes('') || space.muted.includes(channelId)
@@ -267,7 +275,7 @@ export function ChannelView({
 
   useLayoutEffect(() => {
     const el = timeline.current
-    if (el) el.scrollTop = el.scrollHeight
+    if (el && !jumping.current && !continuing.current) el.scrollTop = el.scrollHeight
   }, [newest])
 
   // Whoever reads the newest messages keeps seeing them when a reaction or the composer grows.
@@ -283,7 +291,8 @@ export function ChannelView({
     }
     const observer = new ResizeObserver(() => {
       size = measure()
-      if (atEnd.current && !jumping.current) el.scrollTop = el.scrollHeight
+      const { detached: gaps } = store.get()
+      if (atEnd.current && !jumping.current && !gaps[channelId]) el.scrollTop = el.scrollHeight
     })
     observer.observe(el)
     if (el.firstElementChild) observer.observe(el.firstElementChild)
@@ -292,7 +301,7 @@ export function ChannelView({
       observer.disconnect()
       el.removeEventListener('scroll', onScroll)
     }
-  }, [])
+  }, [channelId])
 
   const loadOlder = async () => {
     const el = timeline.current
@@ -310,9 +319,60 @@ export function ChannelView({
     }
   }
 
+  const loadNewer = async () => {
+    continuing.current = true
+    atEnd.current = false
+    setLoadingNewer(true)
+    try {
+      await engine.loadNewer(spaceId, channelId)
+    } catch (err) {
+      setError(errorKey(err))
+    } finally {
+      setLoadingNewer(false)
+      requestAnimationFrame(() => {
+        continuing.current = false
+      })
+    }
+  }
+
+  const toNewest = async () => {
+    atEnd.current = true
+    try {
+      await engine.loadLatest(spaceId, channelId)
+    } catch (err) {
+      setError(errorKey(err))
+    }
+  }
+
   useEffect(() => {
     input.current?.focus()
   }, [channelId])
+
+  // A quote or a search result leads to a message, whose surroundings may have to load first.
+  useEffect(() => {
+    if (!jump) return
+    let replaced = false
+    const target = jump
+    jumping.current = true
+    setErrorText(null)
+    const arrive = (error: MessageKey | null) => {
+      if (replaced) return
+      jumping.current = false
+      if (store.get().jump === target) store.set({ jump: null })
+      const el = document.getElementById(elementId(channelId, target.seq))
+      if (error || !el) return setErrorText(t(error ?? 'message.gone'))
+      atEnd.current = false
+      el.scrollIntoView({ block: 'center' })
+      el.focus({ preventScroll: true })
+    }
+    engine.loadAround(spaceId, channelId, target.seq).then(
+      () => requestAnimationFrame(() => arrive(null)),
+      (err: unknown) => arrive(errorKey(err)),
+    )
+    return () => {
+      replaced = true
+    }
+  }, [engine, spaceId, channelId, jump])
 
   useEffect(() => {
     shown.current = true
@@ -375,33 +435,6 @@ export function ChannelView({
     } catch (err) {
       setError(errorKey(err))
     }
-  }
-
-  /** Scrolls to an answered message and loads the history up to it if necessary. */
-  const openQuote = async ({ seq }: MessageRef) => {
-    if (jumping.current) return
-    jumping.current = true
-    setError(null)
-    try {
-      for (let page = 0; page < JUMP_PAGES; page++) {
-        const state = store.get()
-        if ((state.messages[channelId]?.[0]?.seq ?? 0) <= seq || !state.more[channelId]) break
-        await engine.loadOlder(spaceId, channelId, LIMITS.messagesPerPage)
-      }
-    } catch (err) {
-      jumping.current = false
-      setError(errorKey(err))
-      return
-    }
-    requestAnimationFrame(() => {
-      jumping.current = false
-      if (!shown.current) return
-      const el = document.getElementById(elementId(channelId, seq))
-      if (!el) return setError('reply.tooFar')
-      atEnd.current = false
-      el.scrollIntoView({ block: 'center' })
-      el.focus({ preventScroll: true })
-    })
   }
 
   const sendFiles = async (text: MessageDraft) => {
@@ -552,6 +585,20 @@ export function ChannelView({
           <button
             type="button"
             className="icon-btn"
+            aria-label={t('search.open')}
+            title={t('search.open')}
+            aria-pressed={searching}
+            onClick={() =>
+              store.set({
+                search: searching ? null : { spaceId, query: '', scope: 'channel', author: null },
+              })
+            }
+          >
+            <Search size={16} strokeWidth={1.5} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
             aria-label={t(muted ? 'push.unmute' : 'push.mute')}
             title={t(muted ? 'push.unmute' : 'push.mute')}
             onClick={() => void toggleMuted()}
@@ -576,21 +623,26 @@ export function ChannelView({
             <button
               type="button"
               className="btn btn-secondary btn-small"
+              aria-label={t('invite.button')}
               onClick={() => setInviteOpen(true)}
             >
               <UserPlus size={14} strokeWidth={1.5} aria-hidden="true" />
-              {t('invite.button')}
+              <span className="wide-only">{t('invite.button')}</span>
             </button>
           ) : null}
           {guild ? (
             <button
               type="button"
               className="btn btn-secondary btn-small"
-              aria-pressed={showMembers}
-              onClick={() => setShowMembers((v) => !v)}
+              aria-label={t('members.toggle', { count: present })}
+              aria-pressed={showMembers && !searching}
+              onClick={() => {
+                store.set({ search: null })
+                setShowMembers(searching || !showMembers)
+              }}
             >
               <Users size={14} strokeWidth={1.5} aria-hidden="true" />
-              {t('members.toggle', { count: guild.members.filter((m) => !m.left).length })}
+              <span className="wide-only">{t('members.toggle', { count: present })}</span>
             </button>
           ) : null}
         </div>
@@ -670,7 +722,7 @@ export function ChannelView({
                         }}
                         onReact={() => setReactTo(m.seq)}
                         onToggleReaction={(emoji) => void toggleReaction(m, emoji)}
-                        onOpenQuote={(reply) => void openQuote(reply)}
+                        onOpenQuote={({ seq }) => store.set({ jump: { channelId, seq } })}
                         onEdit={() => {
                           setEditing(m)
                           setReplyTo(null)
@@ -694,6 +746,25 @@ export function ChannelView({
                   )
                 })
               )}
+              {detached ? (
+                <div className="row" style={{ justifyContent: 'center' }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-small"
+                    onClick={() => void loadNewer()}
+                    disabled={loadingNewer}
+                  >
+                    {loadingNewer ? t('common.loading') : t('channel.loadNewer')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-small"
+                    onClick={() => void toNewest()}
+                  >
+                    {t('channel.toNewest')}
+                  </button>
+                </div>
+              ) : null}
             </div>
           </div>
           <div className="composer-wrap">
@@ -823,7 +894,9 @@ export function ChannelView({
             ) : null}
           </div>
         </div>
-        {guild && showMembers ? (
+        {searching ? (
+          <SearchPanel space={space} channel={channel} />
+        ) : guild && showMembers ? (
           <MemberPanel space={guild} onClose={() => setShowMembers(false)} />
         ) : null}
       </div>

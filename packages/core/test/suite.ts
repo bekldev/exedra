@@ -6,6 +6,7 @@ import {
   type HandshakeItem,
   type KeyringItem,
   type MailboxItem,
+  type ChangesPage,
   type MessagesPage,
   type MlsStatus,
   type SessionStarted,
@@ -878,6 +879,39 @@ export function defineCoreSuite(name: string, setup: () => Promise<Harness>): vo
         bob.api('PUT', path(2), { keyIndex: 0, data: opaque('late') }),
         'not_found',
       )
+    })
+
+    it('lists edits and deletions since a cursor', async () => {
+      const h = await setup()
+      const { members, channelId } = await guildWith(h, 2)
+      const [alice, bob] = members as [Member, Member]
+      await commitPending(alice)
+      const path = (seq: number) => `/c/${channelId}/messages/${seq}`
+      const edit = (seq: number, text: string) =>
+        alice.api('PUT', path(seq), { keyIndex: 0, data: opaque(text) })
+      const changes = (after?: number) =>
+        bob.api<ChangesPage>(
+          'GET',
+          `/c/${channelId}/changes${after === undefined ? '' : `?after=${after}`}`,
+        )
+      for (let i = 0; i < 4; i++) await send(alice, channelId, 0, `m${i}`)
+      await edit(1, 'before')
+
+      const start = await changes()
+      expect(start).toMatchObject({ changes: [], lastSeq: 4, more: false })
+      expect(await changes(start.cursor)).toEqual(start)
+
+      await edit(3, 'first')
+      await alice.api('DELETE', path(2))
+      await edit(3, 'second')
+      const page = await changes(start.cursor)
+      expect(page.changes.map((c) => [c.seq, c.message?.data ?? null])).toEqual([
+        [2, null],
+        [3, opaque('second')],
+      ])
+      expect(page.more).toBe(false)
+      expect((await changes(page.cursor)).changes).toEqual([])
+      expect((await changes(0)).changes.map((c) => c.seq)).toEqual([1, 2, 3])
     })
 
     it('stores encrypted files in chunks and deletes them with their message', async () => {
