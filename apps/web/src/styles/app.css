@@ -678,6 +678,39 @@ select {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.msg-text a {
+  color: var(--ex-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.msg-text code,
+.msg-code {
+  font-family: var(--ex-font-mono);
+  font-size: 13px;
+  background: var(--ex-surface-container-high);
+  border-radius: var(--ex-radius-sm);
+}
+.msg-text code {
+  padding: 2px 4px;
+}
+.msg-code {
+  margin: var(--ex-space-xs) 0;
+  padding: var(--ex-space-md);
+  line-height: 20px;
+  max-height: 400px;
+  overflow: auto;
+}
+.msg-code code {
+  font: inherit;
+}
+.format-hint {
+  display: none;
+}
+@media (min-width: 768px) {
+  .format-hint {
+    display: block;
+  }
+}
 .msg-text.undecryptable {
   font-style: italic;
   color: var(--ex-on-surface-variant);
@@ -730,9 +763,12 @@ select {
   max-height: 200px;
   outline: none;
   font-size: 14px;
+  /* Grows with the text where the browser can do that. */
+  field-sizing: content;
 }
 .composer-note {
-  max-width: 72ch;
+  /* As wide as the composer, whose text is larger. */
+  max-width: 96ch;
   margin: var(--ex-space-xs) auto 0;
   font-size: 12px;
   color: var(--ex-on-surface-variant);

@@ -12,8 +12,10 @@ import { Bell, BellOff, Check, Menu, Paperclip, ShieldAlert, UserPlus, Users } f
 import { LIMITS, MAX_TEXT_LENGTH } from '@exedra/protocol'
 import { Attachments, ChosenFiles } from '../components/Attachments.tsx'
 import { Avatar } from '../components/Avatar.tsx'
+import { MessageText } from '../components/MessageText.tsx'
 import { type MessageKey, formatBytes, formatDay, formatTime, t } from '../i18n/index.ts'
 import { FileError } from '../lib/attachments.ts'
+import { inCodeBlock, toggleMarker } from '../lib/format.ts'
 import { dmPeer, errorKey, useDmName, useEngine, useNames, useVerified } from '../lib/hooks.ts'
 import {
   type ChannelView as ChannelInfo,
@@ -84,7 +86,7 @@ function MessageItem({
           <p className="msg-text undecryptable">{t('message.undecryptable')}</p>
         ) : (
           <>
-            {message.body ? <p className="msg-text">{message.body}</p> : null}
+            {message.body ? <MessageText body={message.body} /> : null}
             {message.files.length > 0 ? (
               <Attachments spaceId={spaceId} channelId={channelId} files={message.files} />
             ) : null}
@@ -273,7 +275,28 @@ export function ChannelView({
   }
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    const el = e.currentTarget
+    const key = e.key.toLowerCase()
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (key === 'b' || key === 'i')) {
+      e.preventDefault()
+      if (el.readOnly) return
+      const change = toggleMarker(
+        el.value,
+        el.selectionStart,
+        el.selectionEnd,
+        key === 'b' ? '**' : '*',
+      )
+      if (el.value.length - (change.end - change.start) + change.insert.length > MAX_TEXT_LENGTH) {
+        return
+      }
+      el.setSelectionRange(change.start, change.end)
+      // Unlike setting the value, this keeps the browser's undo history.
+      if (change.insert) document.execCommand('insertText', false, change.insert)
+      else document.execCommand('delete')
+      el.setSelectionRange(...change.select)
+    } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      // Inside an open code block, Enter starts a new line.
+      if (inCodeBlock(el.value.slice(0, el.selectionStart))) return
       e.preventDefault()
       void submit()
     } else if (e.key === 'Escape' && editing) {
@@ -528,6 +551,12 @@ export function ChannelView({
             {error ? (
               <p className="composer-note error-text" role="alert">
                 {error}
+              </p>
+            ) : null}
+            {!editing && progress === null && !error ? (
+              <p className="composer-note format-hint" id={`format-${channelId}`}>
+                <strong>**{t('format.bold')}**</strong> <em>*{t('format.italic')}*</em>{' '}
+                <code>`{t('format.code')}`</code> <code>```{t('format.block')}```</code>
               </p>
             ) : null}
           </div>
