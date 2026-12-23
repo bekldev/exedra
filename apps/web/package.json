@@ -20,7 +20,7 @@
     "@fontsource/ibm-plex-serif": "5.3.1",
     "@simplewebauthn/browser": "14.2.0",
     "livekit-client": "2.26.3",
-    "lucide-react": "1.93.0",
+    "lucide-react": "1.94.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "uqr": "0.1.3"
