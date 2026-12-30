@@ -17,7 +17,7 @@
     "@exedra/protocol": "workspace:*",
     "@fontsource/dm-sans": "5.3.1",
     "@fontsource/ibm-plex-mono": "5.3.2",
-    "@fontsource/ibm-plex-serif": "5.3.1",
+    "@fontsource/ibm-plex-serif": "6.0.0",
     "@simplewebauthn/browser": "14.2.0",
     "livekit-client": "2.26.3",
     "lucide-react": "1.93.0",
